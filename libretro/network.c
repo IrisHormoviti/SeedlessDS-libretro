@@ -894,39 +894,44 @@ static int wireless_receive_host_packet(void *user, void *data, size_t capacity,
     deadline.tv_nsec %= 1000000000L;
 
     for (;;) {
-        unsigned pending = rx_count;
-        int found = 0;
-        wifi_packet_t matched;
-        while (pending--) {
-            wifi_packet_t packet = rx_queue[rx_read];
+        unsigned index = rx_read;
+        unsigned skipped = 0;
+        while (skipped < rx_count &&
+               rx_queue[index].kind != NDS_WIRELESS_RX_FRAME &&
+               rx_queue[index].kind != NDS_WIRELESS_RX_HOST_COMMAND) {
+            index = (index + 1u) % WIFI_PACKET_QUEUE;
+            skipped++;
+        }
+        if (skipped < rx_count) {
+            const wifi_packet_t *matched = &rx_queue[index];
+            size_t length = matched->length;
+            uint8_t packet_kind = matched->kind;
+            if (length <= capacity) {
+                memcpy(data, matched->data, length);
+                if (timestamp)
+                    *timestamp = matched->timestamp;
+                if (kind)
+                    *kind = (nds_wireless_rx_kind_t)packet_kind;
+            }
+            /* Usually the host packet is at the head. Move only the skipped
+             * entries, preserving their order across ring wraparound. */
+            while (skipped--) {
+                unsigned prev = (index + WIFI_PACKET_QUEUE - 1u) % WIFI_PACKET_QUEUE;
+                rx_queue[index] = rx_queue[prev];
+                index = prev;
+            }
             rx_read = (rx_read + 1u) % WIFI_PACKET_QUEUE;
             rx_count--;
-            if (!found && (packet.kind == NDS_WIRELESS_RX_FRAME ||
-                           packet.kind == NDS_WIRELESS_RX_HOST_COMMAND)) {
-                matched = packet;
-                found = 1;
-            } else {
-                rx_queue[rx_write] = packet;
-                rx_write = (rx_write + 1u) % WIFI_PACKET_QUEUE;
-                rx_count++;
-            }
-        }
-        if (found) {
-            if (matched.length > capacity) {
+            if (length > capacity) {
                 pthread_mutex_unlock(&queue_mutex);
                 return -1;
             }
-            memcpy(data, matched.data, matched.length);
-            if (timestamp)
-                *timestamp = matched.timestamp;
-            if (kind)
-                *kind = (nds_wireless_rx_kind_t)matched.kind;
             network_diag.rx_delivered++;
             if (did_wait) {
                 uint64_t blocked_us;
                 clock_gettime(CLOCK_MONOTONIC, &wait_end);
                 blocked_us = elapsed_us(&wait_start, &wait_end);
-                if (matched.kind == NDS_WIRELESS_RX_HOST_COMMAND) {
+                if (packet_kind == NDS_WIRELESS_RX_HOST_COMMAND) {
                     network_diag.client_cmd_wait_count++;
                     network_diag.client_cmd_wait_total_us += blocked_us;
                     if (blocked_us > network_diag.client_cmd_wait_max_us)
@@ -943,7 +948,7 @@ static int wireless_receive_host_packet(void *user, void *data, size_t capacity,
                 }
             }
             pthread_mutex_unlock(&queue_mutex);
-            return (int)matched.length;
+            return (int)length;
         }
         if (!wait || timed_out ||
             atomic_load(&sync_mode) == SEEDLESS_WIRELESS_SYNC_REALTIME)

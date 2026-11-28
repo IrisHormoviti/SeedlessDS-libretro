@@ -1560,8 +1560,12 @@ static void wifi_receive_host_lockstep(bus_t *bus)
         !(wifi_rd16(WIFI_REG(bus, 0x030)) & 0x8000u))
         return;
 
+    /* During association the guest has no active reply slot yet. Follow
+     * the host clock until the guest programs the negotiated AID. */
+    int associated = wifi_hle_ext.association_aid &&
+        (wifi_rd16(WIFI_REG(bus, 0x028)) & 15u) == wifi_hle_ext.association_aid;
     if (!wifi_mp_host_packet.bytes) {
-        int wait = wifi_hle_ext.us_timestamp >= wifi_hle_ext.client_poll_until ||
+        int wait = !associated || wifi_hle_ext.us_timestamp >= wifi_hle_ext.client_poll_until ||
             !net->wireless_adaptive_pacing ||
             !net->wireless_adaptive_pacing(nds_platform_default()->user);
         bytes = net->wireless_receive_host_packet(
@@ -1578,7 +1582,7 @@ static void wifi_receive_host_lockstep(bus_t *bus)
         wifi_mp_host_packet.bytes = bytes;
     }
     timestamp = wifi_mp_host_packet.timestamp;
-    if (timestamp > wifi_hle_ext.us_timestamp) {
+    if (associated && timestamp > wifi_hle_ext.us_timestamp) {
         /* The host is ahead in emulated time. Let the guest execute until the
          * packet is due, keeping the rest of the receive queue in order. */
         wifi_hle_ext.next_sync = timestamp;
@@ -1597,7 +1601,9 @@ static void wifi_receive_host_lockstep(bus_t *bus)
             wifi_leave_mp_client();
             return;
         }
-        uint64_t rx_ts = wifi_hle_ext.us_timestamp;
+        uint64_t rx_ts = timestamp > wifi_hle_ext.us_timestamp ?
+            timestamp : wifi_hle_ext.us_timestamp;
+        wifi_hle_ext.us_timestamp = rx_ts;
         uint32_t frame_dur = (uint32_t)wifi_rd16(packet + 10u) *
             (packet[8] == 0x14u ? 4u : 8u);
         uint64_t next_sync = rx_ts + frame_dur;
