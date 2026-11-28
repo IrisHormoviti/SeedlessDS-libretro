@@ -136,9 +136,8 @@ typedef struct nds_platform_network {
      * timestamp is copied from the host CMD, so a delayed ACK from a different
      * exchange cannot release this wait. */
     int (*wireless_wait_for_mp_ack)(void *user, uint64_t timestamp);
-    /* Return non-zero when the active sync mode uses local client-side MP ACK
-     * delivery instead of waiting for the host's wire ACK frame. */
-    int (*wireless_local_ack_enabled)(void *user);
+    /* Allow the client to limit emulated runahead after a successful MP ACK. */
+    int (*wireless_adaptive_pacing)(void *user);
     int (*ethernet_enabled)(void *user);
     int (*ethernet_send)(void *user, const void *frame, size_t length);
     int (*ethernet_receive)(void *user, void *frame, size_t capacity);

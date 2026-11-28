@@ -58,7 +58,8 @@ static unsigned tx_read, tx_write, tx_count;
 static int wifi_enabled;
 static _Atomic int internet_enabled;
 static _Atomic int melonds_transport;
-static _Atomic int lockstep_mode = 1; /* 0=realtime, 1=lockstep, 2=adaptive */
+static _Atomic seedless_wireless_sync_mode_t sync_mode =
+    SEEDLESS_WIRELESS_SYNC_ADAPTIVE;
 static _Atomic int melonds_begin_requested;
 static _Atomic int mp_wait_active;
 static _Atomic int tx_pending_count;
@@ -258,6 +259,14 @@ static void receive_packet(const void *buf, size_t length, uint16_t client_id)
     pthread_mutex_unlock(&queue_mutex);
 }
 
+static void clear_queues_locked(void)
+{
+    mp_reply_wait.initialized = mp_reply_wait.expired = 0;
+    rx_count = tx_count = 0;
+    rx_read = rx_write = tx_read = tx_write = 0;
+    atomic_store(&tx_pending_count, 0);
+}
+
 static void start_session(uint16_t client_id, retro_netpacket_send_t send,
                           retro_netpacket_poll_receive_t poll_receive)
 {
@@ -267,10 +276,7 @@ static void start_session(uint16_t client_id, retro_netpacket_send_t send,
     netpacket_poll_receive = poll_receive;
     session_started = send != NULL;
     session_generation++;
-    mp_reply_wait.initialized = mp_reply_wait.expired = 0;
-    rx_count = tx_count = 0;
-    rx_read = rx_write = tx_read = tx_write = 0;
-    atomic_store(&tx_pending_count, 0);
+    clear_queues_locked();
     atomic_store(&session_active_flag, send != NULL);
     pthread_cond_broadcast(&rx_cond);
     pthread_mutex_unlock(&queue_mutex);
@@ -281,12 +287,10 @@ static void stop_session(void)
     pthread_mutex_lock(&queue_mutex);
     session_started = 0;
     session_generation++;
-    mp_reply_wait.initialized = mp_reply_wait.expired = 0;
     local_client_id = 0;
     netpacket_send = NULL;
     netpacket_poll_receive = NULL;
-    rx_count = tx_count = 0;
-    atomic_store(&tx_pending_count, 0);
+    clear_queues_locked();
     atomic_store(&session_active_flag, 0);
     pthread_cond_broadcast(&rx_cond);
     pthread_mutex_unlock(&queue_mutex);
@@ -493,8 +497,7 @@ void seedless_network_set_enabled(int enabled)
     pthread_mutex_lock(&queue_mutex);
     wifi_enabled = enabled;
     if (!enabled) {
-        rx_count = tx_count = 0;
-        atomic_store(&tx_pending_count, 0);
+        clear_queues_locked();
         atomic_store(&melonds_begin_requested, 0);
         session_generation++;
         pthread_cond_broadcast(&rx_cond);
@@ -507,8 +510,7 @@ void seedless_network_set_transport(int use_melonds_lan)
     int next = use_melonds_lan != 0;
     if (atomic_exchange(&melonds_transport, next) != next) {
         pthread_mutex_lock(&queue_mutex);
-        rx_count = tx_count = 0;
-        atomic_store(&tx_pending_count, 0);
+        clear_queues_locked();
         session_generation++;
         pthread_cond_broadcast(&rx_cond);
         pthread_mutex_unlock(&queue_mutex);
@@ -516,11 +518,9 @@ void seedless_network_set_transport(int use_melonds_lan)
     }
 }
 
-void seedless_network_set_lockstep(int mode)
+void seedless_network_set_sync_mode(seedless_wireless_sync_mode_t mode)
 {
-    if (mode < 0 || mode > 2)
-        mode = 1;
-    atomic_store(&lockstep_mode, mode);
+    atomic_store(&sync_mode, mode);
 }
 
 int seedless_network_is_waiting(void)
@@ -540,7 +540,7 @@ int seedless_network_session_active(void)
 
 static unsigned mp_reply_wait_ms(void)
 {
-    if (atomic_load(&lockstep_mode) == 0)
+    if (atomic_load(&sync_mode) == SEEDLESS_WIRELESS_SYNC_REALTIME)
         return WIFI_MP_REPLY_WAIT_REALTIME_MS;
     uint64_t rtt_ms = atomic_load(&mp_rtt_ewma_us) / 1000u;
     uint64_t cap = rtt_ms * 3u + 60u;
@@ -661,10 +661,10 @@ static int wireless_receive(void *user, nds_wireless_rx_kind_t kind,
     return 0;
 }
 
-static int wireless_local_ack_enabled(void *user)
+static int wireless_adaptive_pacing(void *user)
 {
     (void)user;
-    return atomic_load(&lockstep_mode) == 2;
+    return atomic_load(&sync_mode) == SEEDLESS_WIRELESS_SYNC_ADAPTIVE;
 }
 
 static uint16_t wireless_collect_replies(void *user, void *data,
@@ -688,9 +688,6 @@ static uint16_t wireless_collect_replies(void *user, void *data,
         if (!mp_reply_wait.initialized ||
             mp_reply_wait.timestamp != timestamp ||
             mp_reply_wait.generation != generation) {
-            /* Keep host reply collection lossless whenever local client ACK is
-             * active (reliable TCP already guarantees delivery and the client
-             * has already ACKed locally). */
             clock_gettime(rx_cond_clock, &mp_reply_wait.deadline);
             mp_reply_wait.deadline.tv_nsec +=
                 (long)mp_reply_wait_ms() * 1000000L;
@@ -744,11 +741,15 @@ static uint16_t wireless_collect_replies(void *user, void *data,
             int wait_result = pthread_cond_timedwait(
                 &rx_cond, &queue_mutex, &mp_reply_wait.deadline);
             atomic_fetch_sub(&mp_wait_active, 1);
-            if (wait_result != 0) {
-                if (wait_result == ETIMEDOUT) {
-                    mp_reply_wait.expired = 1;
-                    timed_out = 1;
-                }
+            if (!session_started || !wifi_enabled ||
+                session_generation != generation)
+                break;
+            /* Recheck the queue after a timeout. A reply can arrive before
+             * the timed wait reacquires the mutex. */
+            if (wait_result == ETIMEDOUT) {
+                mp_reply_wait.expired = 1;
+                timed_out = 1;
+            } else if (wait_result != 0) {
                 break;
             }
         }
@@ -761,7 +762,7 @@ static uint16_t wireless_collect_replies(void *user, void *data,
         network_diag.mp_reply_wait_total_us += blocked_us;
         if (blocked_us > network_diag.mp_reply_wait_max_us)
             network_diag.mp_reply_wait_max_us = blocked_us;
-        if (timed_out) {
+        if (timed_out && (received & aid_mask) != aid_mask) {
             network_diag.mp_reply_wait_timeouts++;
         } else {
             uint64_t prev = atomic_load(&mp_rtt_ewma_us);
@@ -861,7 +862,6 @@ static int wireless_receive_host_packet(void *user, void *data, size_t capacity,
     struct timespec wait_start, wait_end;
     int did_wait = 0;
     int timed_out = 0;
-    int adaptive = (atomic_load(&lockstep_mode) == 2);
     (void)user;
 
     if (!data || atomic_load(&melonds_transport))
@@ -886,23 +886,6 @@ static int wireless_receive_host_packet(void *user, void *data, size_t capacity,
             wifi_packet_t packet = rx_queue[rx_read];
             rx_read = (rx_read + 1u) % WIFI_PACKET_QUEUE;
             rx_count--;
-            if (adaptive && packet.kind == NDS_WIRELESS_RX_FRAME &&
-                packet.length >= 12u + 24u) {
-                const uint8_t *frame = packet.data + 12u;
-                uint16_t fc;
-                memcpy(&fc, frame, sizeof(fc));
-                if (packet.length >= 12u + 32u && fc == 0x0218u &&
-                    memcmp(frame + 4u, "\x03\x09\xbf\x00\x00\x03", 6u) == 0)
-                    continue;
-                if ((fc & 0x00ffu) == 0x0080u) {
-                    /* Beacons are drained non-blockingly per tick; keep them in
-                     * the queue without waking host lockstep waits. */
-                    rx_queue[rx_write] = packet;
-                    rx_write = (rx_write + 1u) % WIFI_PACKET_QUEUE;
-                    rx_count++;
-                    continue;
-                }
-            }
             if (!found && (packet.kind == NDS_WIRELESS_RX_FRAME ||
                            packet.kind == NDS_WIRELESS_RX_HOST_COMMAND)) {
                 matched = packet;
@@ -947,8 +930,8 @@ static int wireless_receive_host_packet(void *user, void *data, size_t capacity,
             pthread_mutex_unlock(&queue_mutex);
             return (int)matched.length;
         }
-        if (!atomic_load(&lockstep_mode) || !session_started || !wifi_enabled ||
-            session_generation != generation)
+        if (timed_out ||
+            atomic_load(&sync_mode) == SEEDLESS_WIRELESS_SYNC_REALTIME)
             break;
         if (!did_wait) {
             clock_gettime(CLOCK_MONOTONIC, &wait_start);
@@ -959,10 +942,13 @@ static int wireless_receive_host_packet(void *user, void *data, size_t capacity,
             atomic_fetch_add(&mp_wait_active, 1);
             wait_result = pthread_cond_timedwait(&rx_cond, &queue_mutex, &deadline);
             atomic_fetch_sub(&mp_wait_active, 1);
-            if (wait_result != 0) {
-                timed_out = wait_result == ETIMEDOUT;
+            if (!session_started || !wifi_enabled ||
+                session_generation != generation)
                 break;
-            }
+            if (wait_result == ETIMEDOUT)
+                timed_out = 1;
+            else if (wait_result != 0)
+                break;
         }
     }
     if (did_wait) {
@@ -1028,7 +1014,7 @@ void seedless_network_platform_init(nds_platform_t *platform,
     platform->network.wireless_receive_host_packet = wireless_receive_host_packet;
     platform->network.wireless_collect_replies = wireless_collect_replies;
     platform->network.wireless_wait_for_mp_ack = wireless_wait_for_mp_ack;
-    platform->network.wireless_local_ack_enabled = wireless_local_ack_enabled;
+    platform->network.wireless_adaptive_pacing = wireless_adaptive_pacing;
     platform->network.ethernet_enabled = ethernet_enabled;
     platform->network.ethernet_send = ethernet_send;
     platform->network.ethernet_receive = ethernet_receive;

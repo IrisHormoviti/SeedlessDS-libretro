@@ -77,7 +77,7 @@ static char g_save_dir[4096];
 static uint64_t g_config_bits;
 static bool g_libretro_supports_option_categories;
 /* Virtual stylus for devices without a touchscreen: right stick moves,
- * L3 presses. Coordinates are on the lower DS screen (0..W-1, 0..H-1). */
+ * R3 presses. Coordinates are on the lower DS screen (0..W-1, 0..H-1). */
 static float g_stylus_x = (float)(SEEDLESS_SCREEN_W / 2);
 static float g_stylus_y = (float)(SEEDLESS_SCREEN_H / 2);
 static int g_stylus_touching;
@@ -141,6 +141,7 @@ static void wake_save_ram_waiters(void)
 }
 #define STYLUS_DEADZONE 0x1800
 #define STYLUS_SPEED_PX 4.5f
+#define ANALOG_DPAD_DEADZONE 0x1800
 
 static uint32_t *g_frame;
 static size_t g_frame_pixels;
@@ -354,6 +355,24 @@ static int opt_enabled(const char *key, int default_on)
     const char *v = opt_value(key, default_on ? "enabled" : "disabled");
     return strcmp(v, "enabled") == 0 || strcmp(v, "true") == 0 ||
            strcmp(v, "1") == 0;
+}
+
+static void apply_network_options(void)
+{
+    const char *sync = opt_value("seedlessds_local_wireless_sync", "adaptive");
+    seedless_wireless_sync_mode_t mode = SEEDLESS_WIRELESS_SYNC_ADAPTIVE;
+
+    if (strcmp(sync, "lockstep") == 0)
+        mode = SEEDLESS_WIRELESS_SYNC_LOCKSTEP;
+    else if (strcmp(sync, "realtime") == 0)
+        mode = SEEDLESS_WIRELESS_SYNC_REALTIME;
+
+    seedless_network_set_enabled(opt_enabled("seedlessds_local_wireless", 1));
+    seedless_network_set_transport(
+        strcmp(opt_value("seedlessds_local_wireless_transport", "libretro"),
+               "melonds-lan") == 0);
+    seedless_network_set_sync_mode(mode);
+    seedless_network_set_internet_enabled(opt_enabled("seedlessds_internet", 0));
 }
 
 static unsigned opt_unsigned(const char *key, unsigned fallback)
@@ -590,6 +609,25 @@ static uint32_t poll_keys(void)
     P(RETRO_DEVICE_ID_JOYPAD_SELECT, FE_SELECT);
 #undef P
 
+    /* The DS has no analog input, so the left stick acts as the D-pad. */
+    {
+        int16_t ax = input_state_cb(0, RETRO_DEVICE_ANALOG,
+                                    RETRO_DEVICE_INDEX_ANALOG_LEFT,
+                                    RETRO_DEVICE_ID_ANALOG_X);
+        int16_t ay = input_state_cb(0, RETRO_DEVICE_ANALOG,
+                                    RETRO_DEVICE_INDEX_ANALOG_LEFT,
+                                    RETRO_DEVICE_ID_ANALOG_Y);
+
+        if (ax < -ANALOG_DPAD_DEADZONE)
+            keys |= FE_LEFT;
+        if (ax > ANALOG_DPAD_DEADZONE)
+            keys |= FE_RIGHT;
+        if (ay < -ANALOG_DPAD_DEADZONE)
+            keys |= FE_UP;
+        if (ay > ANALOG_DPAD_DEADZONE)
+            keys |= FE_DOWN;
+    }
+
     return keys;
 }
 
@@ -679,27 +717,16 @@ static void poll_touch(nds_input_t *input)
     int16_t my = input_state_cb(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_Y);
     int16_t mbtn =
         input_state_cb(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_LEFT);
-    int l3 = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0,
-                            RETRO_DEVICE_ID_JOYPAD_L3) != 0;
+    int r3 = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0,
+                            RETRO_DEVICE_ID_JOYPAD_R3) != 0;
 
     input->touch_down = 0;
     input->touch_x = 0;
     input->touch_y = 0;
     g_stylus_touching = 0;
 
-    /* Right stick moves the virtual stylus; left stick as fallback. */
+    /* Only the right stick moves the virtual stylus. */
     move_stylus_from_stick(RETRO_DEVICE_INDEX_ANALOG_RIGHT);
-    {
-        int16_t rx = input_state_cb(0, RETRO_DEVICE_ANALOG,
-                                    RETRO_DEVICE_INDEX_ANALOG_RIGHT,
-                                    RETRO_DEVICE_ID_ANALOG_X);
-        int16_t ry = input_state_cb(0, RETRO_DEVICE_ANALOG,
-                                    RETRO_DEVICE_INDEX_ANALOG_RIGHT,
-                                    RETRO_DEVICE_ID_ANALOG_Y);
-        if ((rx > -STYLUS_DEADZONE && rx < STYLUS_DEADZONE) &&
-            (ry > -STYLUS_DEADZONE && ry < STYLUS_DEADZONE))
-            move_stylus_from_stick(RETRO_DEVICE_INDEX_ANALOG_LEFT);
-    }
 
     if (pressed) {
         /* Pointer is [-0x7fff, 0x7fff] over the full framebuffer. */
@@ -735,8 +762,8 @@ static void poll_touch(nds_input_t *input)
             g_stylus_y = (float)input->touch_y;
             g_stylus_touching = 1;
         }
-    } else if (l3) {
-        /* L3 = stylus press at the virtual pointer. */
+    } else if (r3) {
+        /* R3 = stylus press at the virtual pointer. */
         g_cursor_from_stick = 1;
         input->touch_down = 1;
         input->touch_x = (int)(g_stylus_x + 0.5f);
@@ -1002,24 +1029,7 @@ void retro_run(void)
         run_start_ns = pace_profile_now_ns();
 
     check_variables();
-    seedless_network_set_enabled(
-        strcmp(opt_value("seedlessds_local_wireless", "enabled"),
-               "enabled") == 0);
-    seedless_network_set_transport(
-        strcmp(opt_value("seedlessds_local_wireless_transport", "libretro"),
-               "melonds-lan") == 0);
-    {
-        const char *sync_opt = opt_value("seedlessds_local_wireless_sync",
-                                         "lockstep");
-        int sync_mode = 0;
-        if (strcmp(sync_opt, "adaptive") == 0)
-            sync_mode = 2;
-        else if (strcmp(sync_opt, "lockstep") == 0)
-            sync_mode = 1;
-        seedless_network_set_lockstep(sync_mode);
-    }
-    seedless_network_set_internet_enabled(
-        strcmp(opt_value("seedlessds_internet", "disabled"), "enabled") == 0);
+    apply_network_options();
     seedless_network_pump();
 
     input_poll_cb();
@@ -1401,12 +1411,16 @@ bool retro_load_game(const struct retro_game_info *info)
         {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT, "Right"},
         {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L, "L"},
         {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R, "R"},
-        {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3,
+        {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R3,
          "Virtual stylus touch"},
         {0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT,
          RETRO_DEVICE_ID_ANALOG_X, "Virtual stylus X"},
         {0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT,
          RETRO_DEVICE_ID_ANALOG_Y, "Virtual stylus Y"},
+        {0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT,
+         RETRO_DEVICE_ID_ANALOG_X, "D-pad X"},
+        {0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT,
+         RETRO_DEVICE_ID_ANALOG_Y, "D-pad Y"},
         {0, 0, 0, 0, NULL},
     };
 
@@ -1428,24 +1442,7 @@ bool retro_load_game(const struct retro_game_info *info)
     g_pace_flip_us = g_pace_video_us = g_pace_audio_us = 0;
     g_scale = opt_scale("seedlessds_resolution", 1);
     apply_core_options(0);
-    seedless_network_set_enabled(
-        strcmp(opt_value("seedlessds_local_wireless", "enabled"),
-               "enabled") == 0);
-    seedless_network_set_transport(
-        strcmp(opt_value("seedlessds_local_wireless_transport", "libretro"),
-               "melonds-lan") == 0);
-    {
-        const char *sync_opt = opt_value("seedlessds_local_wireless_sync",
-                                         "lockstep");
-        int sync_mode = 0;
-        if (strcmp(sync_opt, "adaptive") == 0)
-            sync_mode = 2;
-        else if (strcmp(sync_opt, "lockstep") == 0)
-            sync_mode = 1;
-        seedless_network_set_lockstep(sync_mode);
-    }
-    seedless_network_set_internet_enabled(
-        strcmp(opt_value("seedlessds_internet", "disabled"), "enabled") == 0);
+    apply_network_options();
     seedless_network_platform_init(&g_network_platform, environ_cb);
 
     snprintf(g_rom_path, sizeof g_rom_path, "%s", info->path);

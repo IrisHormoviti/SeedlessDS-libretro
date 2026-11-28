@@ -13,7 +13,8 @@ This specific fork is adapted for running on [ClamOS](https://github.com/IrisHor
 - Dual screens stacked vertically (256×384, XRGB8888)
 - 44100 Hz stereo (OpenSL stub → ring buffer → libretro)
 - Standard NDS buttons + touch (Pointer / Mouse on the lower screen)
-- Virtual stylus: right stick (left stick fallback) moves the cursor, L3 presses the lower screen; crosshair overlay
+- Virtual stylus: right stick moves the cursor, R3 presses the lower screen; crosshair overlay
+- Left stick acts as the D-pad
 - BIOS / Firmware under the system directory (same filenames as SeedlessDS)
 - Core options map DraStic / Seedless `config_bits` (frameskip, hires 3D, audio, saves, Slot-2, etc.)
 
@@ -49,15 +50,16 @@ melonDS's LAN discovery beacon and joins the first available host automatically;
 ENet traffic uses UDP port 7064. The target must provide `libenet.so.7` at
 runtime (ClamOS includes it).
 
-With **Libretro Netpacket**, the HLE pauses emulated time at each multiplayer
-command until timestamp-matched replies arrive, then pauses the client at that
-command until its matching host acknowledgement arrives. The frontend continues
-servicing packet callbacks during each wait. Each wait is bounded to 150 ms;
-this preserves the DS command/reply/ack ordering over slower links, but adds
-wall-clock stalls and is not rollback netcode. Netpacket logs report wait
-counts, total and maximum blocked microseconds, and timeouts. Wi-Fi HLE logs
-report discovery, association, MP replies, acknowledgement waits, and receive
-drop stages so device runs can distinguish transport delay from protocol loss.
+With **Libretro Netpacket**, **Adaptive** is the default **Local Wireless Sync
+Mode**. The emulator waits for replies to the current multiplayer command and
+delivers the host's acknowledgement, including its retry mask. After a
+successful acknowledgement, Adaptive lets the client resume listening within
+roughly one DS frame of emulated time. **Strict Lockstep** is available for
+compatibility and uses the full runahead signaled by the host. Both modes bound
+network waits to 120–250 ms based on observed delay. **Realtime** polls for host
+packets without blocking and caps reply and acknowledgement waits at 50 ms.
+The frontend continues servicing packet callbacks during waits. Netpacket and
+Wi-Fi HLE logs report timeouts and receive drops.
 
 The **Internet Access Point** option exposes the emulated `melonAP` access point
 and a dependency-free Rust user-mode NAT for WFC games. The NAT supports DHCP,
