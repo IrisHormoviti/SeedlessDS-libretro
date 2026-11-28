@@ -55,6 +55,7 @@ static struct {
     uint64_t last_mp_success;
     uint64_t us_fraction;
     uint32_t mp_command_airtime;
+    uint64_t mp_timeout_at;
     uint32_t cmd_counter;
     uint32_t client_sync_timeouts;
     uint16_t random;
@@ -957,6 +958,24 @@ static void wifi_tx_slot(bus_t *bus, unsigned slot, unsigned reg, unsigned kind)
         (uint32_t)offset + 12u + length > 0x2000u)
         return;
 
+    if (kind == NDS_WIRELESS_TX_HOST_COMMAND)
+        wifi_hle_ext.mp_timeout_at = 0;
+    if (kind == NDS_WIRELESS_TX_HOST_COMMAND && length >= 28u &&
+        (wifi_rd16(WIFI_REG(bus, 0x0ee)) & 1u)) {
+        const uint8_t *command = ram + offset;
+        unsigned byte_time = command[8] == 0x14u ? 4u : 8u;
+        unsigned preamble = byte_time == 4u ? wifi_preamble_length(bus) : 192u;
+        uint32_t duration = preamble + wifi_mp_command_airtime(command) + 32u * byte_time;
+        if (wifi_hle_ext.cmd_counter <= duration + 100u) {
+            /* The host cannot fit this exchange before the command deadline.
+             * Complete the local timeout without putting a poll on the air. */
+            wifi_hle_state(bus)[1] = 1;
+            wifi_hle_ext.mp_timeout_at = wifi_hle_ext.us_timestamp +
+                (wifi_hle_ext.cmd_counter > 100u ? wifi_hle_ext.cmd_counter - 100u : 1u);
+            wifi_wr16(WIFI_REG(bus, 0x0b6), wifi_rd16(WIFI_REG(bus, 0x0b6)) | 2u);
+            return;
+        }
+    }
     channel = wifi_transport_channel(bus);
     memcpy(packet, ram + offset, 12u + length);
     if (kind != NDS_WIRELESS_TX_CLIENT_REPLY && kind != NDS_WIRELESS_TX_ACK) {
@@ -1096,11 +1115,9 @@ static void wifi_trigger_irq14(bus_t *bus, int source)
 /* melonDS runs this counter from its 8 us Wi-Fi timer. The HLE core ticks
  * every ~1 ms, so accumulate emulated cycles and preserve the same 1024 us
  * beacon-count cadence without adding a per-instruction radio timer. */
-static void wifi_beacon_tick(bus_t *bus, uint64_t elapsed_cycles)
+static void wifi_beacon_tick(bus_t *bus, uint64_t elapsed_cycles, uint64_t elapsed_us)
 {
     uint64_t accumulated = wifi_rd64(WIFI_HLE_TIMER_STATE(bus));
-    uint64_t elapsed_us = elapsed_cycles * UINT64_C(1000000) /
-                          WIFI_SCHED_CYCLES_PER_SEC;
     if ((wifi_rd16(WIFI_REG(bus, 0x0ee)) & 1u) && wifi_hle_ext.cmd_counter) {
         if (elapsed_us >= wifi_hle_ext.cmd_counter)
             wifi_hle_ext.cmd_counter = 0;
@@ -1340,6 +1357,21 @@ static void wifi_mp_collect_replies(bus_t *bus)
         if (net->wireless_collect_replies)
             net->wireless_collect_replies(nds_platform_default()->user,
                 wifi_mp_reply_slots, sizeof(wifi_mp_reply_slots), 0, 0, 0, NULL);
+        return;
+    }
+    if (wifi_hle_ext.mp_timeout_at) {
+        if (now < wifi_hle_ext.mp_timeout_at)
+            return;
+        uint16_t descriptor = wifi_rd16(WIFI_REG(bus, 0x090));
+        uint16_t offset = (descriptor & 0x0fffu) << 1;
+        wifi_wr16(ram + offset, 5u);
+        wifi_wr16(WIFI_REG(bus, 0x090), descriptor & 0x7fffu);
+        wifi_wr16(WIFI_REG(bus, 0x0b6), wifi_rd16(WIFI_REG(bus, 0x0b6)) & ~2u);
+        wifi_wr16(WIFI_REG(bus, 0x210), (wifi_rd16(WIFI_REG(bus, 0x210)) + 1u) & 0x0fffu);
+        wifi_hle_ext.mp_timeout_at = 0;
+        state[1] = 0;
+        wifi_set_rf_status(bus, 1u);
+        wifi_raise(bus, 1u << 12);
         return;
     }
     pending = wifi_rd16(state + 28u);
@@ -1691,7 +1723,7 @@ void wifi_hle_tick(bus_t *bus)
         wifi_power_tick(bus, elapsed_cycles);
     }
     wifi_wr64(wifi_hle_state(bus) + 4u, cycles);
-    wifi_beacon_tick(bus, elapsed_cycles);
+    wifi_beacon_tick(bus, elapsed_cycles, elapsed_us);
     if (wifi_hle_ext.is_mp_client) {
         wifi_receive_host_lockstep(bus);
     } else {

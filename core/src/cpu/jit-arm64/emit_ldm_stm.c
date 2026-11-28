@@ -111,9 +111,10 @@ unsigned char *jit_emit_arm_block_data_transfer(jit_emitter_t *machine, uint32_t
             int ne = ((w13 & w20) != w13);
             if (machine->is_arm9 == 0u) {
                 if (!ne) w4 = 0u;
-            } else if (!ne && (w26_reglist & ~w12rn) != 0u) {
-                if ((w26_reglist & (0u - w12rn)) == w12rn)
-                    w4 = 0u;
+            } else if (!ne && (w20 & (UINT32_C(1) << 20)) != 0u) {
+                /* LDM whose base is in the list: ARM9 loads the base like any
+                 * other register, so a writeback must not clobber it. */
+                w4 = 0u;
             }
         }
 
