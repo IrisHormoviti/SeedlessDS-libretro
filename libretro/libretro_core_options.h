@@ -74,7 +74,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "seedlessds_local_wireless_sync",
       "Local Wireless Sync Mode",
       NULL,
-      "Lockstep holds the emulated radio at MP command/reply boundaries up to 150 ms so latency-sensitive games stay connected over LAN. Realtime caps waits at 50 ms.",
+      "Lockstep holds the emulated radio at MP command/reply boundaries so latency-sensitive games stay connected over LAN. Realtime caps waits at 50 ms.",
       NULL,
       "wireless",
       {

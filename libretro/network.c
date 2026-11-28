@@ -27,12 +27,18 @@ extern int32_t seedless_nat_receive(void *ctx, uint8_t *out, size_t capacity);
 #define WIFI_MP_REPLY_WAIT_LOCKSTEP_MIN_MS 120u
 #define WIFI_MP_REPLY_WAIT_LOCKSTEP_MAX_MS 250u
 #define WIFI_MP_REPLY_WAIT_REALTIME_MS 50u
+#define WIFI_MP_STEADY_THRESHOLD 120u
+#define WIFI_MP_SKIP_COOLDOWN_FRAMES 10u
+#define WIFI_MP_JITTER_CAP_MIN_MS 24u
+#define WIFI_MP_JITTER_CAP_MAX_MS 35u
+#define WIFI_MP_CLIENT_JITTER_CAP_MS 32u
 
 typedef struct wifi_packet {
     uint8_t kind;
     uint8_t reserved;
     uint16_t aid;
     uint64_t timestamp;
+    struct timespec queued_at;
     size_t length;
     uint8_t data[WIFI_PACKET_CAPACITY];
 } wifi_packet_t;
@@ -60,6 +66,8 @@ static _Atomic int melonds_transport;
 static _Atomic int lockstep_mode = 1;
 static _Atomic int melonds_begin_requested;
 static _Atomic int mp_wait_active;
+static _Atomic int tx_pending_count;
+static _Atomic int session_active_flag;
 static _Atomic uint64_t mp_rtt_ewma_us = 50000u;
 static unsigned mp_reply_wait_ms(void);
 static retro_log_printf_t melonds_log_cb;
@@ -72,6 +80,10 @@ static struct {
     int initialized;
     int expired;
 } mp_reply_wait;
+static unsigned mp_host_steady_streak;
+static unsigned mp_host_skip_cooldown;
+static unsigned mp_client_steady_streak;
+static unsigned mp_client_skip_cooldown;
 static uint16_t local_client_id;
 static uint8_t local_wireless_mac[6];
 static retro_netpacket_send_t netpacket_send;
@@ -80,6 +92,8 @@ static struct {
     uint64_t tx_enqueued;
     uint64_t tx_sent;
     uint64_t tx_gated;
+    uint64_t tx_queue_wait_total_us;
+    uint64_t tx_queue_wait_max_us;
     uint64_t rx_callbacks;
     uint64_t rx_queued;
     uint64_t rx_delivered;
@@ -93,8 +107,15 @@ static struct {
     uint64_t mp_ack_wait_total_us;
     uint64_t mp_ack_wait_max_us;
     uint64_t mp_ack_wait_timeouts;
+    uint64_t client_cmd_wait_count;
+    uint64_t client_cmd_wait_total_us;
+    uint64_t client_cmd_wait_max_us;
+    uint64_t client_ack_wait_count;
+    uint64_t client_ack_wait_total_us;
+    uint64_t client_ack_wait_max_us;
+    uint64_t client_ack_wait_timeouts;
 } network_diag;
-static unsigned network_diag_frames;
+static struct timespec network_diag_last_ts;
 
 static void *nat_context;
 
@@ -256,8 +277,12 @@ static void start_session(uint16_t client_id, retro_netpacket_send_t send,
     session_started = send != NULL;
     session_generation++;
     mp_reply_wait.initialized = mp_reply_wait.expired = 0;
+    mp_host_steady_streak = mp_host_skip_cooldown = 0;
+    mp_client_steady_streak = mp_client_skip_cooldown = 0;
     rx_count = tx_count = 0;
     rx_read = rx_write = tx_read = tx_write = 0;
+    atomic_store(&tx_pending_count, 0);
+    atomic_store(&session_active_flag, send != NULL);
     pthread_cond_broadcast(&rx_cond);
     pthread_mutex_unlock(&queue_mutex);
 }
@@ -268,10 +293,14 @@ static void stop_session(void)
     session_started = 0;
     session_generation++;
     mp_reply_wait.initialized = mp_reply_wait.expired = 0;
+    mp_host_steady_streak = mp_host_skip_cooldown = 0;
+    mp_client_steady_streak = mp_client_skip_cooldown = 0;
     local_client_id = 0;
     netpacket_send = NULL;
     netpacket_poll_receive = NULL;
     rx_count = tx_count = 0;
+    atomic_store(&tx_pending_count, 0);
+    atomic_store(&session_active_flag, 0);
     pthread_cond_broadcast(&rx_cond);
     pthread_mutex_unlock(&queue_mutex);
 }
@@ -336,7 +365,12 @@ void seedless_network_pump(void)
         packet = tx_queue[tx_read];
         tx_read = (tx_read + 1u) % WIFI_PACKET_QUEUE;
         tx_count--;
+        atomic_store(&tx_pending_count, (int)tx_count);
         pthread_mutex_unlock(&queue_mutex);
+
+        struct timespec send_now;
+        clock_gettime(CLOCK_MONOTONIC, &send_now);
+        uint64_t qwait = elapsed_us(&packet.queued_at, &send_now);
 
         if (atomic_load(&melonds_transport)) {
             (void)seedless_melonds_lan_send(packet.kind, packet.aid,
@@ -359,6 +393,9 @@ void seedless_network_pump(void)
         }
         pthread_mutex_lock(&queue_mutex);
         network_diag.tx_sent++;
+        network_diag.tx_queue_wait_total_us += qwait;
+        if (qwait > network_diag.tx_queue_wait_max_us)
+            network_diag.tx_queue_wait_max_us = qwait;
         pthread_mutex_unlock(&queue_mutex);
     }
 
@@ -370,25 +407,36 @@ void seedless_network_pump(void)
             poll_receive();
     }
 
-    if (++network_diag_frames >= 120u) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (network_diag_last_ts.tv_sec == 0 && network_diag_last_ts.tv_nsec == 0) {
+        network_diag_last_ts = now;
+    } else if (elapsed_us(&network_diag_last_ts, &now) >= UINT64_C(2000000)) {
         struct {
             uint64_t tx_enqueued, tx_sent, tx_gated;
+            uint64_t tx_queue_wait_total_us, tx_queue_wait_max_us;
             uint64_t rx_callbacks, rx_queued, rx_delivered;
             uint64_t rx_dropped, rx_malformed;
             uint64_t reply_wait_count, reply_wait_total_us;
             uint64_t reply_wait_max_us, reply_wait_timeouts;
             uint64_t ack_wait_count, ack_wait_total_us;
             uint64_t ack_wait_max_us, ack_wait_timeouts;
+            uint64_t client_cmd_wait_count, client_cmd_wait_total_us;
+            uint64_t client_cmd_wait_max_us;
+            uint64_t client_ack_wait_count, client_ack_wait_total_us;
+            uint64_t client_ack_wait_max_us, client_ack_wait_timeouts;
         } stats;
         int session;
         int enabled;
         uint16_t client_id;
-        char message[640];
-        network_diag_frames = 0;
+        char message[768];
+        network_diag_last_ts = now;
         pthread_mutex_lock(&queue_mutex);
         stats.tx_enqueued = network_diag.tx_enqueued;
         stats.tx_sent = network_diag.tx_sent;
         stats.tx_gated = network_diag.tx_gated;
+        stats.tx_queue_wait_total_us = network_diag.tx_queue_wait_total_us;
+        stats.tx_queue_wait_max_us = network_diag.tx_queue_wait_max_us;
         stats.rx_callbacks = network_diag.rx_callbacks;
         stats.rx_queued = network_diag.rx_queued;
         stats.rx_delivered = network_diag.rx_delivered;
@@ -402,27 +450,47 @@ void seedless_network_pump(void)
         stats.ack_wait_total_us = network_diag.mp_ack_wait_total_us;
         stats.ack_wait_max_us = network_diag.mp_ack_wait_max_us;
         stats.ack_wait_timeouts = network_diag.mp_ack_wait_timeouts;
+        stats.client_cmd_wait_count = network_diag.client_cmd_wait_count;
+        stats.client_cmd_wait_total_us = network_diag.client_cmd_wait_total_us;
+        stats.client_cmd_wait_max_us = network_diag.client_cmd_wait_max_us;
+        stats.client_ack_wait_count = network_diag.client_ack_wait_count;
+        stats.client_ack_wait_total_us = network_diag.client_ack_wait_total_us;
+        stats.client_ack_wait_max_us = network_diag.client_ack_wait_max_us;
+        stats.client_ack_wait_timeouts = network_diag.client_ack_wait_timeouts;
         memset(&network_diag, 0, sizeof(network_diag));
         session = session_started;
         enabled = wifi_enabled;
         client_id = local_client_id;
         pthread_mutex_unlock(&queue_mutex);
         snprintf(message, sizeof(message),
-            "SeedlessDS: netpacket stats session=%d client=%u wifi=%d transport=%s tx(q=%llu sent=%llu gated=%llu) rx(cb=%llu queued=%llu delivered=%llu dropped=%llu malformed=%llu) mp_wait(host=%llu total=%lluus max=%lluus timeout=%llu client=%llu total=%lluus max=%lluus timeout=%llu rtt_ewma=%lluus wait_cap=%ums)",
+            "SeedlessDS: netpacket stats session=%d client=%u wifi=%d transport=%s tx(q=%llu sent=%llu gated=%llu) tx_q(avg=%lluus max=%lluus) rx(cb=%llu queued=%llu delivered=%llu dropped=%llu malformed=%llu) host(n=%llu avg=%lluus max=%lluus to=%llu) cli_cmd(n=%llu avg=%lluus max=%lluus) cli_ack(n=%llu avg=%lluus max=%lluus to=%llu) mp_ack(n=%llu total=%lluus max=%lluus to=%llu) rtt_ewma=%lluus wait_cap=%ums",
             session, client_id, enabled,
             atomic_load(&melonds_transport) ? "melonds-lan" : "libretro",
             (unsigned long long)stats.tx_enqueued,
             (unsigned long long)stats.tx_sent,
             (unsigned long long)stats.tx_gated,
+            (unsigned long long)(stats.tx_sent ?
+                stats.tx_queue_wait_total_us / stats.tx_sent : 0),
+            (unsigned long long)stats.tx_queue_wait_max_us,
             (unsigned long long)stats.rx_callbacks,
             (unsigned long long)stats.rx_queued,
             (unsigned long long)stats.rx_delivered,
             (unsigned long long)stats.rx_dropped,
             (unsigned long long)stats.rx_malformed,
             (unsigned long long)stats.reply_wait_count,
-            (unsigned long long)stats.reply_wait_total_us,
+            (unsigned long long)(stats.reply_wait_count ?
+                stats.reply_wait_total_us / stats.reply_wait_count : 0),
             (unsigned long long)stats.reply_wait_max_us,
             (unsigned long long)stats.reply_wait_timeouts,
+            (unsigned long long)stats.client_cmd_wait_count,
+            (unsigned long long)(stats.client_cmd_wait_count ?
+                stats.client_cmd_wait_total_us / stats.client_cmd_wait_count : 0),
+            (unsigned long long)stats.client_cmd_wait_max_us,
+            (unsigned long long)stats.client_ack_wait_count,
+            (unsigned long long)(stats.client_ack_wait_count ?
+                stats.client_ack_wait_total_us / stats.client_ack_wait_count : 0),
+            (unsigned long long)stats.client_ack_wait_max_us,
+            (unsigned long long)stats.client_ack_wait_timeouts,
             (unsigned long long)stats.ack_wait_count,
             (unsigned long long)stats.ack_wait_total_us,
             (unsigned long long)stats.ack_wait_max_us,
@@ -439,6 +507,9 @@ void seedless_network_set_enabled(int enabled)
     wifi_enabled = enabled;
     if (!enabled) {
         rx_count = tx_count = 0;
+        mp_host_steady_streak = mp_host_skip_cooldown = 0;
+        mp_client_steady_streak = mp_client_skip_cooldown = 0;
+        atomic_store(&tx_pending_count, 0);
         atomic_store(&melonds_begin_requested, 0);
         session_generation++;
         pthread_cond_broadcast(&rx_cond);
@@ -452,6 +523,9 @@ void seedless_network_set_transport(int use_melonds_lan)
     if (atomic_exchange(&melonds_transport, next) != next) {
         pthread_mutex_lock(&queue_mutex);
         rx_count = tx_count = 0;
+        mp_host_steady_streak = mp_host_skip_cooldown = 0;
+        mp_client_steady_streak = mp_client_skip_cooldown = 0;
+        atomic_store(&tx_pending_count, 0);
         session_generation++;
         pthread_cond_broadcast(&rx_cond);
         pthread_mutex_unlock(&queue_mutex);
@@ -469,9 +543,19 @@ int seedless_network_is_waiting(void)
     return atomic_load(&mp_wait_active) > 0;
 }
 
+int seedless_network_has_pending_tx(void)
+{
+    return atomic_load(&tx_pending_count) > 0;
+}
+
+int seedless_network_session_active(void)
+{
+    return atomic_load(&session_active_flag) != 0;
+}
+
 static unsigned mp_reply_wait_ms(void)
 {
-    if (!atomic_load(&lockstep_mode))
+    if (atomic_load(&lockstep_mode) == 0)
         return WIFI_MP_REPLY_WAIT_REALTIME_MS;
     uint64_t rtt_ms = atomic_load(&mp_rtt_ewma_us) / 1000u;
     uint64_t cap = rtt_ms * 3u + 60u;
@@ -547,11 +631,13 @@ static int wireless_send(void *user, nds_wireless_tx_kind_t kind,
     packet->kind = (uint8_t)kind;
     packet->aid = aid;
     packet->timestamp = timestamp;
+    clock_gettime(CLOCK_MONOTONIC, &packet->queued_at);
     packet->length = length;
     if (length)
         memcpy(packet->data, data, length);
     tx_write = (tx_write + 1u) % WIFI_PACKET_QUEUE;
     tx_count++;
+    atomic_store(&tx_pending_count, (int)tx_count);
     network_diag.tx_enqueued++;
     pthread_mutex_unlock(&queue_mutex);
     return (int)length;
@@ -611,9 +697,20 @@ static uint16_t wireless_collect_replies(void *user, void *data,
         if (!mp_reply_wait.initialized ||
             mp_reply_wait.timestamp != timestamp ||
             mp_reply_wait.generation != generation) {
+            unsigned wait_ms = mp_reply_wait_ms();
+            if (atomic_load(&lockstep_mode) &&
+                mp_host_steady_streak >= WIFI_MP_STEADY_THRESHOLD &&
+                mp_host_skip_cooldown == 0) {
+                uint64_t rtt_ms = atomic_load(&mp_rtt_ewma_us) / 1000u;
+                uint64_t cap = rtt_ms * 2u + 8u;
+                if (cap < WIFI_MP_JITTER_CAP_MIN_MS)
+                    cap = WIFI_MP_JITTER_CAP_MIN_MS;
+                if (cap > WIFI_MP_JITTER_CAP_MAX_MS)
+                    cap = WIFI_MP_JITTER_CAP_MAX_MS;
+                wait_ms = (unsigned)cap;
+            }
             clock_gettime(rx_cond_clock, &mp_reply_wait.deadline);
-            mp_reply_wait.deadline.tv_nsec +=
-                (long)mp_reply_wait_ms() * 1000000L;
+            mp_reply_wait.deadline.tv_nsec += (long)wait_ms * 1000000L;
             mp_reply_wait.deadline.tv_sec +=
                 mp_reply_wait.deadline.tv_nsec / 1000000000L;
             mp_reply_wait.deadline.tv_nsec %= 1000000000L;
@@ -672,6 +769,14 @@ static uint16_t wireless_collect_replies(void *user, void *data,
                 break;
             }
         }
+    }
+    if (aid_mask && (received & aid_mask) == aid_mask) {
+        if (mp_host_steady_streak < WIFI_MP_STEADY_THRESHOLD)
+            mp_host_steady_streak++;
+        if (mp_host_skip_cooldown > 0)
+            mp_host_skip_cooldown--;
+    } else if (timed_out) {
+        mp_host_skip_cooldown = WIFI_MP_SKIP_COOLDOWN_FRAMES;
     }
     if (did_wait) {
         uint64_t blocked_us;
@@ -792,10 +897,16 @@ static int wireless_receive_host_packet(void *user, void *data, size_t capacity,
         return 0;
     }
     generation = session_generation;
-    clock_gettime(rx_cond_clock, &deadline);
-    deadline.tv_nsec += (long)mp_reply_wait_ms() * 1000000L;
-    deadline.tv_sec += deadline.tv_nsec / 1000000000L;
-    deadline.tv_nsec %= 1000000000L;
+    {
+        unsigned wait_ms = (atomic_load(&lockstep_mode) &&
+            mp_client_steady_streak >= WIFI_MP_STEADY_THRESHOLD &&
+            mp_client_skip_cooldown == 0) ?
+                WIFI_MP_CLIENT_JITTER_CAP_MS : mp_reply_wait_ms();
+        clock_gettime(rx_cond_clock, &deadline);
+        deadline.tv_nsec += (long)wait_ms * 1000000L;
+        deadline.tv_sec += deadline.tv_nsec / 1000000000L;
+        deadline.tv_nsec %= 1000000000L;
+    }
 
     for (;;) {
         unsigned pending = rx_count;
@@ -805,6 +916,23 @@ static int wireless_receive_host_packet(void *user, void *data, size_t capacity,
             wifi_packet_t packet = rx_queue[rx_read];
             rx_read = (rx_read + 1u) % WIFI_PACKET_QUEUE;
             rx_count--;
+            if (packet.kind == NDS_WIRELESS_RX_FRAME &&
+                packet.length >= 12u + 24u) {
+                const uint8_t *frame = packet.data + 12u;
+                uint16_t fc;
+                memcpy(&fc, frame, sizeof(fc));
+                if (packet.length >= 12u + 32u && fc == 0x0218u &&
+                    memcmp(frame + 4u, "\x03\x09\xbf\x00\x00\x03", 6u) == 0)
+                    continue;
+                if ((fc & 0x00ffu) == 0x0080u) {
+                    /* Beacons are drained non-blockingly per tick; keep them in
+                     * the queue without waking host lockstep waits. */
+                    rx_queue[rx_write] = packet;
+                    rx_write = (rx_write + 1u) % WIFI_PACKET_QUEUE;
+                    rx_count++;
+                    continue;
+                }
+            }
             if (!found && (packet.kind == NDS_WIRELESS_RX_FRAME ||
                            packet.kind == NDS_WIRELESS_RX_HOST_COMMAND)) {
                 matched = packet;
@@ -826,14 +954,27 @@ static int wireless_receive_host_packet(void *user, void *data, size_t capacity,
             if (kind)
                 *kind = (nds_wireless_rx_kind_t)matched.kind;
             network_diag.rx_delivered++;
+            if (matched.kind == NDS_WIRELESS_RX_HOST_COMMAND) {
+                if (mp_client_steady_streak < WIFI_MP_STEADY_THRESHOLD)
+                    mp_client_steady_streak++;
+                if (mp_client_skip_cooldown > 0)
+                    mp_client_skip_cooldown--;
+            }
             if (did_wait) {
                 uint64_t blocked_us;
                 clock_gettime(CLOCK_MONOTONIC, &wait_end);
                 blocked_us = elapsed_us(&wait_start, &wait_end);
-                network_diag.mp_ack_wait_count++;
-                network_diag.mp_ack_wait_total_us += blocked_us;
-                if (blocked_us > network_diag.mp_ack_wait_max_us)
-                    network_diag.mp_ack_wait_max_us = blocked_us;
+                if (matched.kind == NDS_WIRELESS_RX_HOST_COMMAND) {
+                    network_diag.client_cmd_wait_count++;
+                    network_diag.client_cmd_wait_total_us += blocked_us;
+                    if (blocked_us > network_diag.client_cmd_wait_max_us)
+                        network_diag.client_cmd_wait_max_us = blocked_us;
+                } else {
+                    network_diag.client_ack_wait_count++;
+                    network_diag.client_ack_wait_total_us += blocked_us;
+                    if (blocked_us > network_diag.client_ack_wait_max_us)
+                        network_diag.client_ack_wait_max_us = blocked_us;
+                }
                 {
                     uint64_t prev = atomic_load(&mp_rtt_ewma_us);
                     atomic_store(&mp_rtt_ewma_us, (prev * 3u + blocked_us) / 4u);
@@ -860,16 +1001,18 @@ static int wireless_receive_host_packet(void *user, void *data, size_t capacity,
             }
         }
     }
+    if (timed_out)
+        mp_client_skip_cooldown = WIFI_MP_SKIP_COOLDOWN_FRAMES;
     if (did_wait) {
         uint64_t blocked_us;
         clock_gettime(CLOCK_MONOTONIC, &wait_end);
         blocked_us = elapsed_us(&wait_start, &wait_end);
-        network_diag.mp_ack_wait_count++;
-        network_diag.mp_ack_wait_total_us += blocked_us;
-        if (blocked_us > network_diag.mp_ack_wait_max_us)
-            network_diag.mp_ack_wait_max_us = blocked_us;
+        network_diag.client_ack_wait_count++;
+        network_diag.client_ack_wait_total_us += blocked_us;
+        if (blocked_us > network_diag.client_ack_wait_max_us)
+            network_diag.client_ack_wait_max_us = blocked_us;
         if (timed_out)
-            network_diag.mp_ack_wait_timeouts++;
+            network_diag.client_ack_wait_timeouts++;
     }
     pthread_mutex_unlock(&queue_mutex);
     return 0;

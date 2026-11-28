@@ -976,8 +976,18 @@ void retro_reset(void)
 void retro_run(void)
 {
     nds_input_t input;
-    int ms;
     uint64_t profile_start = 0;
+    uint64_t run_start_ns = 0;
+    uint64_t wait_start_ns = 0;
+    uint32_t flip_us = 0, video_us = 0, audio_us = 0;
+    int net_active;
+    static uint64_t pace_last_run_end_ns;
+    static uint64_t pace_window_start_ns;
+    static uint64_t pace_frames;
+    static uint64_t pace_run_total_us, pace_run_max_us;
+    static uint64_t pace_gap_total_us, pace_gap_max_us;
+    static uint64_t pace_flip_total_us, pace_flip_max_us;
+    static uint64_t pace_video_total_us, pace_audio_total_us;
 
     pthread_mutex_lock(&g_save_ram_mutex);
     g_frontend_started = 1;
@@ -986,6 +996,10 @@ void retro_run(void)
 
     if (!g_nds || !g_emu_running)
         return;
+
+    net_active = seedless_network_session_active();
+    if (net_active || g_pace_profile_enabled)
+        run_start_ns = pace_profile_now_ns();
 
     check_variables();
     seedless_network_set_enabled(
@@ -1010,39 +1024,121 @@ void retro_run(void)
 
     /* Bounded wait: never block RetroArch's menu / input forever if the
      * emu thread stalls before producing a flip. */
-    if (g_pace_profile_enabled)
+    if (net_active || g_pace_profile_enabled)
         profile_start = pace_profile_now_ns();
-    for (ms = 0; ms < 64 || (seedless_network_is_waiting() && ms < 520); ms++) {
+    wait_start_ns = (net_active || g_pace_profile_enabled) ?
+        profile_start : pace_profile_now_ns();
+    for (;;) {
+        uint64_t waited_ns;
+        uint64_t budget_ns;
         if (recon_present_seen != recon_present_flips) {
             nds_wait_screen(g_nds);
             break;
         }
         /* MP reply waits can hold the emulation thread at a radio boundary.
          * Continue servicing libretro's packet callbacks on this frontend
-         * thread at sub-ms cadence so exchanges are not delayed by vsync. */
+         * thread tightly so exchanges are not delayed by timer slack. */
         seedless_network_pump();
-        usleep(500);
+        waited_ns = pace_profile_now_ns() - wait_start_ns;
+        budget_ns = seedless_network_is_waiting() ?
+            260000000ull : 32000000ull;
+        if (waited_ns >= budget_ns)
+            break;
+        if (seedless_network_has_pending_tx())
+            continue;
+        usleep(seedless_network_is_waiting() ? 50u : 200u);
     }
     seedless_network_pump();
-    if (g_pace_profile_enabled)
-        g_pace_flip_us = pace_profile_elapsed_us(profile_start);
+    if (net_active || g_pace_profile_enabled) {
+        flip_us = pace_profile_elapsed_us(profile_start);
+        if (g_pace_profile_enabled)
+            g_pace_flip_us = flip_us;
+    }
 
-    if (g_pace_profile_enabled)
+    if (net_active || g_pace_profile_enabled)
         profile_start = pace_profile_now_ns();
     present_video();
-    if (g_pace_profile_enabled)
-        g_pace_video_us = pace_profile_elapsed_us(profile_start);
+    if (net_active || g_pace_profile_enabled) {
+        video_us = pace_profile_elapsed_us(profile_start);
+        if (g_pace_profile_enabled)
+            g_pace_video_us = video_us;
+    }
+    seedless_network_pump();
 
-    if (g_pace_profile_enabled)
+    if (net_active || g_pace_profile_enabled)
         profile_start = pace_profile_now_ns();
     present_audio();
-    if (g_pace_profile_enabled)
-        g_pace_audio_us = pace_profile_elapsed_us(profile_start);
+    if (net_active || g_pace_profile_enabled) {
+        audio_us = pace_profile_elapsed_us(profile_start);
+        if (g_pace_profile_enabled)
+            g_pace_audio_us = audio_us;
+    }
 
     seedless_network_pump();
 
     pump_microphone();
     seedless_mic_service();
+
+    if (net_active && run_start_ns) {
+        uint64_t run_end_ns = pace_profile_now_ns();
+        uint64_t run_us = run_end_ns >= run_start_ns ?
+            (run_end_ns - run_start_ns) / 1000ull : 0;
+        uint64_t gap_us = (pace_last_run_end_ns &&
+                           run_start_ns >= pace_last_run_end_ns) ?
+            (run_start_ns - pace_last_run_end_ns) / 1000ull : 0;
+        if (pace_window_start_ns == 0)
+            pace_window_start_ns = run_start_ns;
+        if (pace_last_run_end_ns) {
+            pace_gap_total_us += gap_us;
+            if (gap_us > pace_gap_max_us)
+                pace_gap_max_us = gap_us;
+        }
+        pace_frames++;
+        pace_run_total_us += run_us;
+        if (run_us > pace_run_max_us)
+            pace_run_max_us = run_us;
+        pace_flip_total_us += flip_us;
+        if (flip_us > pace_flip_max_us)
+            pace_flip_max_us = flip_us;
+        pace_video_total_us += video_us;
+        pace_audio_total_us += audio_us;
+        pace_last_run_end_ns = run_end_ns;
+        if (run_end_ns - pace_window_start_ns >= 2000000000ull && pace_frames) {
+            double window_s =
+                (double)(run_end_ns - pace_window_start_ns) / 1000000000.0;
+            double fps = window_s > 0.0 ? (double)pace_frames / window_s : 0.0;
+            char pace_msg[256];
+            snprintf(pace_msg, sizeof(pace_msg),
+                "SeedlessDS: pace stats fps=%.1f run(avg=%lluus max=%lluus) gap(avg=%lluus max=%lluus) flip(avg=%lluus max=%lluus) video(avg=%lluus) audio(avg=%lluus)",
+                fps,
+                (unsigned long long)(pace_run_total_us / pace_frames),
+                (unsigned long long)pace_run_max_us,
+                (unsigned long long)(pace_gap_total_us / pace_frames),
+                (unsigned long long)pace_gap_max_us,
+                (unsigned long long)(pace_flip_total_us / pace_frames),
+                (unsigned long long)pace_flip_max_us,
+                (unsigned long long)(pace_video_total_us / pace_frames),
+                (unsigned long long)(pace_audio_total_us / pace_frames));
+            fprintf(stderr, "[SeedlessDS INFO] %s\n", pace_msg);
+            fflush(stderr);
+            if (log_cb)
+                log_cb(RETRO_LOG_INFO, "%s\n", pace_msg);
+            pace_window_start_ns = run_end_ns;
+            pace_frames = 0;
+            pace_run_total_us = pace_run_max_us = 0;
+            pace_gap_total_us = pace_gap_max_us = 0;
+            pace_flip_total_us = pace_flip_max_us = 0;
+            pace_video_total_us = pace_audio_total_us = 0;
+        }
+    } else {
+        pace_last_run_end_ns = 0;
+        pace_window_start_ns = 0;
+        pace_frames = 0;
+        pace_run_total_us = pace_run_max_us = 0;
+        pace_gap_total_us = pace_gap_max_us = 0;
+        pace_flip_total_us = pace_flip_max_us = 0;
+        pace_video_total_us = pace_audio_total_us = 0;
+    }
 }
 
 size_t retro_serialize_size(void)
