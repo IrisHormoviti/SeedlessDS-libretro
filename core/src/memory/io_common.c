@@ -1464,6 +1464,8 @@ static void wifi_receive_host_lockstep(bus_t *bus)
     uint64_t timestamp = 0;
     nds_wireless_rx_kind_t kind = NDS_WIRELESS_RX_FRAME;
     const nds_platform_network_t *net = &nds_platform_default()->network;
+    int use_local_ack = net->wireless_local_ack_enabled &&
+        net->wireless_local_ack_enabled(nds_platform_default()->user);
     uint16_t flags;
     int bytes;
 
@@ -1473,9 +1475,10 @@ static void wifi_receive_host_lockstep(bus_t *bus)
         !(wifi_rd16(WIFI_REG(bus, 0x030)) & 0x8000u))
         return;
 
-    /* Always drain queued beacons and management frames non-blockingly so they
-     * never wake or stall wireless_receive_host_packet() or alter next_sync. */
-    if (net->wireless_receive) {
+    /* In adaptive mode, drain queued beacons and management frames
+     * non-blockingly so they never wake or stall wireless_receive_host_packet()
+     * or alter next_sync. */
+    if (use_local_ack && net->wireless_receive) {
         while (!wifi_rx_transfer.active && !wifi_com_active(bus)) {
             bytes = net->wireless_receive(nds_platform_default()->user,
                 NDS_WIRELESS_RX_FRAME, packet, sizeof(packet), &timestamp);
@@ -1505,7 +1508,8 @@ static void wifi_receive_host_lockstep(bus_t *bus)
             nds_platform_default()->user, packet, sizeof(packet),
             &timestamp, &kind);
         if (bytes <= 0) {
-            wifi_hle_ext.next_sync = wifi_hle_ext.us_timestamp + 16700u;
+            wifi_hle_ext.next_sync = wifi_hle_ext.us_timestamp +
+                (use_local_ack ? UINT64_C(16700) : UINT64_C(20000));
             if (++wifi_hle_ext.client_sync_timeouts >= 10u) {
                 wifi_hle_ext.is_mp_client = 0;
                 wifi_hle_ext.local_ack_pending = 0;
@@ -1514,7 +1518,7 @@ static void wifi_receive_host_lockstep(bus_t *bus)
             }
             return;
         }
-        if (!wifi_is_wire_mp_ack(packet, bytes))
+        if (!use_local_ack || !wifi_is_wire_mp_ack(packet, bytes))
             break;
     }
 
@@ -1545,7 +1549,7 @@ static void wifi_receive_host_lockstep(bus_t *bus)
                 if (client_mask & (1u << i))
                     num_clients++;
             }
-            if (replied) {
+            if (use_local_ack && replied) {
                 uint8_t *ack = wifi_hle_ext.local_ack;
                 uint8_t *ack_frame = ack + 12u;
                 uint64_t ack_due = rx_ts + frame_dur + 112u +
@@ -1575,6 +1579,12 @@ static void wifi_receive_host_lockstep(bus_t *bus)
                 return;
             }
             next_sync += 112u + ((uint32_t)client_time + 10u) * num_clients;
+        } else if (wifi_is_wire_mp_ack(packet, bytes)) {
+            uint32_t runahead = 0;
+            memcpy(&runahead, packet, sizeof(runahead));
+            if (runahead > 200000u)
+                runahead = 200000u;
+            next_sync += runahead;
         }
         wifi_hle_ext.us_timestamp = rx_ts;
         wifi_hle_ext.next_sync = next_sync;

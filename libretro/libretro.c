@@ -1008,9 +1008,16 @@ void retro_run(void)
     seedless_network_set_transport(
         strcmp(opt_value("seedlessds_local_wireless_transport", "libretro"),
                "melonds-lan") == 0);
-    seedless_network_set_lockstep(
-        strcmp(opt_value("seedlessds_local_wireless_sync", "lockstep"),
-               "lockstep") == 0);
+    {
+        const char *sync_opt = opt_value("seedlessds_local_wireless_sync",
+                                         "adaptive");
+        int sync_mode = 0;
+        if (strcmp(sync_opt, "adaptive") == 0)
+            sync_mode = 2;
+        else if (strcmp(sync_opt, "lockstep") == 0)
+            sync_mode = 1;
+        seedless_network_set_lockstep(sync_mode);
+    }
     seedless_network_set_internet_enabled(
         strcmp(opt_value("seedlessds_internet", "disabled"), "enabled") == 0);
     seedless_network_pump();
@@ -1427,9 +1434,16 @@ bool retro_load_game(const struct retro_game_info *info)
     seedless_network_set_transport(
         strcmp(opt_value("seedlessds_local_wireless_transport", "libretro"),
                "melonds-lan") == 0);
-    seedless_network_set_lockstep(
-        strcmp(opt_value("seedlessds_local_wireless_sync", "lockstep"),
-               "lockstep") == 0);
+    {
+        const char *sync_opt = opt_value("seedlessds_local_wireless_sync",
+                                         "adaptive");
+        int sync_mode = 0;
+        if (strcmp(sync_opt, "adaptive") == 0)
+            sync_mode = 2;
+        else if (strcmp(sync_opt, "lockstep") == 0)
+            sync_mode = 1;
+        seedless_network_set_lockstep(sync_mode);
+    }
     seedless_network_set_internet_enabled(
         strcmp(opt_value("seedlessds_internet", "disabled"), "enabled") == 0);
     seedless_network_platform_init(&g_network_platform, environ_cb);

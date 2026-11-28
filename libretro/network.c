@@ -29,8 +29,6 @@ extern int32_t seedless_nat_receive(void *ctx, uint8_t *out, size_t capacity);
 #define WIFI_MP_REPLY_WAIT_REALTIME_MS 50u
 #define WIFI_MP_STEADY_THRESHOLD 120u
 #define WIFI_MP_SKIP_COOLDOWN_FRAMES 10u
-#define WIFI_MP_JITTER_CAP_MIN_MS 24u
-#define WIFI_MP_JITTER_CAP_MAX_MS 35u
 #define WIFI_MP_CLIENT_JITTER_CAP_MS 32u
 
 typedef struct wifi_packet {
@@ -63,7 +61,7 @@ static unsigned tx_read, tx_write, tx_count;
 static int wifi_enabled;
 static _Atomic int internet_enabled;
 static _Atomic int melonds_transport;
-static _Atomic int lockstep_mode = 1;
+static _Atomic int lockstep_mode = 2; /* 0=realtime, 1=lockstep, 2=adaptive */
 static _Atomic int melonds_begin_requested;
 static _Atomic int mp_wait_active;
 static _Atomic int tx_pending_count;
@@ -80,8 +78,6 @@ static struct {
     int initialized;
     int expired;
 } mp_reply_wait;
-static unsigned mp_host_steady_streak;
-static unsigned mp_host_skip_cooldown;
 static unsigned mp_client_steady_streak;
 static unsigned mp_client_skip_cooldown;
 static uint16_t local_client_id;
@@ -277,7 +273,6 @@ static void start_session(uint16_t client_id, retro_netpacket_send_t send,
     session_started = send != NULL;
     session_generation++;
     mp_reply_wait.initialized = mp_reply_wait.expired = 0;
-    mp_host_steady_streak = mp_host_skip_cooldown = 0;
     mp_client_steady_streak = mp_client_skip_cooldown = 0;
     rx_count = tx_count = 0;
     rx_read = rx_write = tx_read = tx_write = 0;
@@ -293,7 +288,6 @@ static void stop_session(void)
     session_started = 0;
     session_generation++;
     mp_reply_wait.initialized = mp_reply_wait.expired = 0;
-    mp_host_steady_streak = mp_host_skip_cooldown = 0;
     mp_client_steady_streak = mp_client_skip_cooldown = 0;
     local_client_id = 0;
     netpacket_send = NULL;
@@ -507,7 +501,6 @@ void seedless_network_set_enabled(int enabled)
     wifi_enabled = enabled;
     if (!enabled) {
         rx_count = tx_count = 0;
-        mp_host_steady_streak = mp_host_skip_cooldown = 0;
         mp_client_steady_streak = mp_client_skip_cooldown = 0;
         atomic_store(&tx_pending_count, 0);
         atomic_store(&melonds_begin_requested, 0);
@@ -523,7 +516,6 @@ void seedless_network_set_transport(int use_melonds_lan)
     if (atomic_exchange(&melonds_transport, next) != next) {
         pthread_mutex_lock(&queue_mutex);
         rx_count = tx_count = 0;
-        mp_host_steady_streak = mp_host_skip_cooldown = 0;
         mp_client_steady_streak = mp_client_skip_cooldown = 0;
         atomic_store(&tx_pending_count, 0);
         session_generation++;
@@ -533,9 +525,11 @@ void seedless_network_set_transport(int use_melonds_lan)
     }
 }
 
-void seedless_network_set_lockstep(int lockstep)
+void seedless_network_set_lockstep(int mode)
 {
-    atomic_store(&lockstep_mode, lockstep != 0);
+    if (mode < 0 || mode > 2)
+        mode = 2;
+    atomic_store(&lockstep_mode, mode);
 }
 
 int seedless_network_is_waiting(void)
@@ -676,6 +670,12 @@ static int wireless_receive(void *user, nds_wireless_rx_kind_t kind,
     return 0;
 }
 
+static int wireless_local_ack_enabled(void *user)
+{
+    (void)user;
+    return atomic_load(&lockstep_mode) == 2;
+}
+
 static uint16_t wireless_collect_replies(void *user, void *data,
                                          size_t capacity, uint64_t timestamp,
                                          uint16_t aid_mask)
@@ -697,20 +697,12 @@ static uint16_t wireless_collect_replies(void *user, void *data,
         if (!mp_reply_wait.initialized ||
             mp_reply_wait.timestamp != timestamp ||
             mp_reply_wait.generation != generation) {
-            unsigned wait_ms = mp_reply_wait_ms();
-            if (atomic_load(&lockstep_mode) &&
-                mp_host_steady_streak >= WIFI_MP_STEADY_THRESHOLD &&
-                mp_host_skip_cooldown == 0) {
-                uint64_t rtt_ms = atomic_load(&mp_rtt_ewma_us) / 1000u;
-                uint64_t cap = rtt_ms * 2u + 8u;
-                if (cap < WIFI_MP_JITTER_CAP_MIN_MS)
-                    cap = WIFI_MP_JITTER_CAP_MIN_MS;
-                if (cap > WIFI_MP_JITTER_CAP_MAX_MS)
-                    cap = WIFI_MP_JITTER_CAP_MAX_MS;
-                wait_ms = (unsigned)cap;
-            }
+            /* Keep host reply collection lossless whenever local client ACK is
+             * active (reliable TCP already guarantees delivery and the client
+             * has already ACKed locally). */
             clock_gettime(rx_cond_clock, &mp_reply_wait.deadline);
-            mp_reply_wait.deadline.tv_nsec += (long)wait_ms * 1000000L;
+            mp_reply_wait.deadline.tv_nsec +=
+                (long)mp_reply_wait_ms() * 1000000L;
             mp_reply_wait.deadline.tv_sec +=
                 mp_reply_wait.deadline.tv_nsec / 1000000000L;
             mp_reply_wait.deadline.tv_nsec %= 1000000000L;
@@ -769,14 +761,6 @@ static uint16_t wireless_collect_replies(void *user, void *data,
                 break;
             }
         }
-    }
-    if (aid_mask && (received & aid_mask) == aid_mask) {
-        if (mp_host_steady_streak < WIFI_MP_STEADY_THRESHOLD)
-            mp_host_steady_streak++;
-        if (mp_host_skip_cooldown > 0)
-            mp_host_skip_cooldown--;
-    } else if (timed_out) {
-        mp_host_skip_cooldown = WIFI_MP_SKIP_COOLDOWN_FRAMES;
     }
     if (did_wait) {
         uint64_t blocked_us;
@@ -886,6 +870,7 @@ static int wireless_receive_host_packet(void *user, void *data, size_t capacity,
     struct timespec wait_start, wait_end;
     int did_wait = 0;
     int timed_out = 0;
+    int adaptive = (atomic_load(&lockstep_mode) == 2);
     (void)user;
 
     if (!data || atomic_load(&melonds_transport))
@@ -898,7 +883,7 @@ static int wireless_receive_host_packet(void *user, void *data, size_t capacity,
     }
     generation = session_generation;
     {
-        unsigned wait_ms = (atomic_load(&lockstep_mode) &&
+        unsigned wait_ms = (adaptive &&
             mp_client_steady_streak >= WIFI_MP_STEADY_THRESHOLD &&
             mp_client_skip_cooldown == 0) ?
                 WIFI_MP_CLIENT_JITTER_CAP_MS : mp_reply_wait_ms();
@@ -916,7 +901,7 @@ static int wireless_receive_host_packet(void *user, void *data, size_t capacity,
             wifi_packet_t packet = rx_queue[rx_read];
             rx_read = (rx_read + 1u) % WIFI_PACKET_QUEUE;
             rx_count--;
-            if (packet.kind == NDS_WIRELESS_RX_FRAME &&
+            if (adaptive && packet.kind == NDS_WIRELESS_RX_FRAME &&
                 packet.length >= 12u + 24u) {
                 const uint8_t *frame = packet.data + 12u;
                 uint16_t fc;
@@ -954,11 +939,13 @@ static int wireless_receive_host_packet(void *user, void *data, size_t capacity,
             if (kind)
                 *kind = (nds_wireless_rx_kind_t)matched.kind;
             network_diag.rx_delivered++;
-            if (matched.kind == NDS_WIRELESS_RX_HOST_COMMAND) {
+            if (adaptive && matched.kind == NDS_WIRELESS_RX_HOST_COMMAND) {
                 if (mp_client_steady_streak < WIFI_MP_STEADY_THRESHOLD)
                     mp_client_steady_streak++;
                 if (mp_client_skip_cooldown > 0)
                     mp_client_skip_cooldown--;
+            } else if (!adaptive) {
+                mp_client_steady_streak = mp_client_skip_cooldown = 0;
             }
             if (did_wait) {
                 uint64_t blocked_us;
@@ -1001,7 +988,7 @@ static int wireless_receive_host_packet(void *user, void *data, size_t capacity,
             }
         }
     }
-    if (timed_out)
+    if (adaptive && timed_out)
         mp_client_skip_cooldown = WIFI_MP_SKIP_COOLDOWN_FRAMES;
     if (did_wait) {
         uint64_t blocked_us;
@@ -1066,6 +1053,7 @@ void seedless_network_platform_init(nds_platform_t *platform,
     platform->network.wireless_receive_host_packet = wireless_receive_host_packet;
     platform->network.wireless_collect_replies = wireless_collect_replies;
     platform->network.wireless_wait_for_mp_ack = wireless_wait_for_mp_ack;
+    platform->network.wireless_local_ack_enabled = wireless_local_ack_enabled;
     platform->network.ethernet_enabled = ethernet_enabled;
     platform->network.ethernet_send = ethernet_send;
     platform->network.ethernet_receive = ethernet_receive;
