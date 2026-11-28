@@ -1,0 +1,13 @@
+[package]
+name = "seedlessds-nat"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "seedlessds_nat"
+crate-type = ["staticlib"]
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1

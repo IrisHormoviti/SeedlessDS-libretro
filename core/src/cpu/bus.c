@@ -1309,10 +1309,10 @@ void *bus_region_init_channel_descriptors(bus_t *bus)
     bus->region[40].code_bits = 0;
     bus->region[41].read8 = (void *)io_reg_read_returns_zero;
     bus->region[41].read16 = (void *)io_read_port16;
-    bus->region[41].read32 = (void *)io_read32_unmapped_zero;
+    bus->region[41].read32 = (void *)io_read_port32;
     bus->region[41].write8 = (void *)io9_write32_noop_tail;
     bus->region[41].write16 = (void *)io_write_port16;
-    bus->region[41].write32 = (void *)io7_write8_noop_tail;
+    bus->region[41].write32 = (void *)io_write_port32;
     bus->region[41].page_bits = 0;
     bus->region[41].code_bits = 0;
 

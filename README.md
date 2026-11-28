@@ -38,6 +38,34 @@ Output：`build/seedlessds_libretro.so`
 
 Requires CMake ≥ 3.18 and pthread. If the target lacks zlib, zlib 1.3.1 is fetched and linked statically. The first configure also downloads UnRAR / LZMA SDK.
 
+### DS wireless
+
+Enable **Local Wireless Multiplayer** for DS-to-DS wireless and Download Play.
+**Local Wireless Transport** selects either the frontend's `RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE`
+session (`Libretro Netpacket`) or melonDS's native LAN protocol (`Join melonDS
+LAN session`). For melonDS LAN, start a LAN host in melonDS on the PC and run
+the game on both systems on the same local network. Seedless listens for
+melonDS's LAN discovery beacon and joins the first available host automatically;
+ENet traffic uses UDP port 7064. The target must provide `libenet.so.7` at
+runtime (ClamOS includes it).
+
+With **Libretro Netpacket**, the HLE pauses emulated time at each multiplayer
+command until timestamp-matched replies arrive, then pauses the client at that
+command until its matching host acknowledgement arrives. The frontend continues
+servicing packet callbacks during each wait. Each wait is bounded to 150 ms;
+this preserves the DS command/reply/ack ordering over slower links, but adds
+wall-clock stalls and is not rollback netcode. Netpacket logs report wait
+counts, total and maximum blocked microseconds, and timeouts. Wi-Fi HLE logs
+report discovery, association, MP replies, acknowledgement waits, and receive
+drop stages so device runs can distinguish transport delay from protocol loss.
+
+The **Internet Access Point** option exposes the emulated `melonAP` access point
+and a dependency-free Rust user-mode NAT for WFC games. The NAT supports DHCP,
+DNS forwarding, UDP, TCP proxying, and ICMP echo over IPv4. Its resolver is read from the host's
+`/etc/resolv.conf`, with `1.1.1.1` as a fallback. Building requires Cargo and the
+Rust standard library for the target (AArch64 GNU for Linux, AArch64 Android for
+NDK builds). Install the matching Rust target with `rustup target add` if needed.
+
 Android NDK example：
 
 ```bash
@@ -48,8 +76,6 @@ cmake -S . -B build-android \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build build-android -j
 ```
-
-An x86_64 build is possible with `SEEDLESS_ALLOW_NON_AARCH64` (JIT stubs), but it **cannot actually run games**.
 
 ### RG DS / RG DS Plus performance
 

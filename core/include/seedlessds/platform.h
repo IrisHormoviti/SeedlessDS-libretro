@@ -93,6 +93,54 @@ typedef struct nds_platform_video {
     void (*screen_wait)(void *user);
 } nds_platform_video_t;
 
+/* DS wireless multiplayer traffic stays at the emulated radio-frame level.
+ * Internet access is a separate Ethernet-frame path used by the emulated AP. */
+typedef enum nds_wireless_tx_kind {
+    NDS_WIRELESS_TX_FRAME = 0,
+    NDS_WIRELESS_TX_HOST_COMMAND,
+    NDS_WIRELESS_TX_CLIENT_REPLY,
+    NDS_WIRELESS_TX_ACK,
+} nds_wireless_tx_kind_t;
+
+typedef enum nds_wireless_rx_kind {
+    NDS_WIRELESS_RX_FRAME = 0,
+    NDS_WIRELESS_RX_HOST_COMMAND,
+} nds_wireless_rx_kind_t;
+
+typedef struct nds_platform_network {
+    /* Return the session-local DS station address used on the virtual radio.
+     * This lets peers with identical synthetic firmware identify separately. */
+    int (*wireless_get_local_mac)(void *user, uint8_t mac[6]);
+    int (*wireless_start)(void *user);
+    void (*wireless_stop)(void *user);
+    int (*wireless_send)(void *user, nds_wireless_tx_kind_t kind,
+                         const void *frame, size_t length,
+                         uint64_t timestamp, uint16_t aid);
+    /* Return packet bytes, 0 when no packet is ready, or a negative value
+     * when the local link has ended. */
+    int (*wireless_receive)(void *user, nds_wireless_rx_kind_t kind,
+                            void *frame, size_t capacity,
+                            uint64_t *timestamp);
+    /* Blocking client-side lockstep receive for the next host packet
+     * (Beacon, MP CMD, or MP ACK) in FIFO order. Returns packet bytes,
+     * or 0 on timeout/inactive. */
+    int (*wireless_receive_host_packet)(void *user, void *frame, size_t capacity,
+                                        uint64_t *timestamp,
+                                        nds_wireless_rx_kind_t *kind);
+    /* Collect timestamp-matched MP replies into 8192-byte slots indexed by
+     * (AID - 1). Each populated slot contains a DS TX header and 802.11 frame. */
+    uint16_t (*wireless_collect_replies)(void *user, void *frame,
+                                         size_t capacity, uint64_t timestamp,
+                                         uint16_t aid_mask);
+    /* Wait at a client-side MP transaction boundary for its host ACK. The
+     * timestamp is copied from the host CMD, so a delayed ACK from a different
+     * exchange cannot release this wait. */
+    int (*wireless_wait_for_mp_ack)(void *user, uint64_t timestamp);
+    int (*ethernet_enabled)(void *user);
+    int (*ethernet_send)(void *user, const void *frame, size_t length);
+    int (*ethernet_receive)(void *user, void *frame, size_t capacity);
+} nds_platform_network_t;
+
 struct nds_platform {
     void *user;
     const char *name;
@@ -103,9 +151,11 @@ struct nds_platform {
     nds_platform_memory_t memory;
     nds_platform_video_t video;
     void (*log)(void *user, int level, const char *message);
+    nds_platform_network_t network;
 };
 
 const nds_platform_t *nds_platform_default(void);
+void nds_platform_set(const nds_platform_t *platform);
 
 void *platform_file_open(const char *path, const char *mode);
 int platform_file_open_fd(const char *path, int flags);

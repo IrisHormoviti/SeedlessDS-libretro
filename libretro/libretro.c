@@ -15,6 +15,7 @@
 #include <libretro.h>
 #include "libretro_internal.h"
 #include "libretro_core_options.h"
+#include "network.h"
 #ifdef SEEDLESS_GLES_COMPUTE
 #include "compute.h"
 #endif
@@ -57,6 +58,7 @@ static retro_input_poll_t input_poll_cb;
 static retro_input_state_t input_state_cb;
 
 static nds_t *g_nds;
+static nds_platform_t g_network_platform;
 static pthread_t g_emu_thread;
 static pthread_mutex_t g_save_ram_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_save_ram_cond = PTHREAD_COND_INITIALIZER;
@@ -986,6 +988,18 @@ void retro_run(void)
         return;
 
     check_variables();
+    seedless_network_set_enabled(
+        strcmp(opt_value("seedlessds_local_wireless", "enabled"),
+               "enabled") == 0);
+    seedless_network_set_transport(
+        strcmp(opt_value("seedlessds_local_wireless_transport", "libretro"),
+               "melonds-lan") == 0);
+    seedless_network_set_lockstep(
+        strcmp(opt_value("seedlessds_local_wireless_sync", "lockstep"),
+               "lockstep") == 0);
+    seedless_network_set_internet_enabled(
+        strcmp(opt_value("seedlessds_internet", "disabled"), "enabled") == 0);
+    seedless_network_pump();
 
     input_poll_cb();
     memset(&input, 0, sizeof input);
@@ -998,13 +1012,18 @@ void retro_run(void)
      * emu thread stalls before producing a flip. */
     if (g_pace_profile_enabled)
         profile_start = pace_profile_now_ns();
-    for (ms = 0; ms < 32; ms++) {
+    for (ms = 0; ms < 64 || (seedless_network_is_waiting() && ms < 520); ms++) {
         if (recon_present_seen != recon_present_flips) {
             nds_wait_screen(g_nds);
             break;
         }
-        usleep(1000);
+        /* MP reply waits can hold the emulation thread at a radio boundary.
+         * Continue servicing libretro's packet callbacks on this frontend
+         * thread at sub-ms cadence so exchanges are not delayed by vsync. */
+        seedless_network_pump();
+        usleep(500);
     }
+    seedless_network_pump();
     if (g_pace_profile_enabled)
         g_pace_flip_us = pace_profile_elapsed_us(profile_start);
 
@@ -1019,6 +1038,8 @@ void retro_run(void)
     present_audio();
     if (g_pace_profile_enabled)
         g_pace_audio_us = pace_profile_elapsed_us(profile_start);
+
+    seedless_network_pump();
 
     pump_microphone();
     seedless_mic_service();
@@ -1157,18 +1178,26 @@ void retro_cheat_set(unsigned index, bool enabled, const char *code)
     /* Action Replay / CodeBreaker text parsing can be added later. */
 }
 
-/* ClamOS stores the user's name and birthday in /home/.directory and the
- * accent in kdeglobals; clam-libretro passes them here. The core rebuilds the
- * firmware user-settings blocks from this frontend state on boot, so setting
- * the file on disk alone is not enough. */
-static void apply_clam_firmware_user(void)
+/* Rebuild the emulated DS user settings from the libretro frontend profile
+ * before boot. */
+static void apply_firmware_user(void)
 {
     frontend_t *g = FRONTEND;
-    const char *name = getenv("CLAM_NDS_USER_NAME");
+    const char *name = NULL;
     const char *color = getenv("CLAM_NDS_FAVORITE_COLOR");
     const char *month = getenv("CLAM_NDS_BIRTHDAY_MONTH");
     const char *day = getenv("CLAM_NDS_BIRTHDAY_DAY");
     const char *region = getenv("CLAM_NDS_REGION");
+
+    /* GET_USERNAME is the standard libretro profile source for every
+     * frontend, including ClamOS's system username. */
+    const char *frontend_name = NULL;
+    if (environ_cb != NULL &&
+        environ_cb(RETRO_ENVIRONMENT_GET_USERNAME, &frontend_name) &&
+        frontend_name != NULL && frontend_name[0] != '\0')
+        name = frontend_name;
+    if (name == NULL || name[0] == '\0')
+        name = "SeedlessDS";
 
     /* The DS firmware has no separate region field: the region picks the
      * system language stored in the user settings, which is what the
@@ -1284,8 +1313,7 @@ bool retro_load_game(const struct retro_game_info *info)
 #if !defined(__aarch64__) && !defined(__arm64__)
     if (log_cb)
         log_cb(RETRO_LOG_ERROR,
-               CORE_NAME ": SeedlessDS-Core JIT requires AArch64; "
-               "this x86_64 build cannot run games\n");
+               CORE_NAME ": SeedlessDS-Core JIT requires AArch64\n");
     return false;
 #endif
 
@@ -1297,6 +1325,18 @@ bool retro_load_game(const struct retro_game_info *info)
     g_pace_flip_us = g_pace_video_us = g_pace_audio_us = 0;
     g_scale = opt_scale("seedlessds_resolution", 1);
     apply_core_options(0);
+    seedless_network_set_enabled(
+        strcmp(opt_value("seedlessds_local_wireless", "enabled"),
+               "enabled") == 0);
+    seedless_network_set_transport(
+        strcmp(opt_value("seedlessds_local_wireless_transport", "libretro"),
+               "melonds-lan") == 0);
+    seedless_network_set_lockstep(
+        strcmp(opt_value("seedlessds_local_wireless_sync", "lockstep"),
+               "lockstep") == 0);
+    seedless_network_set_internet_enabled(
+        strcmp(opt_value("seedlessds_internet", "disabled"), "enabled") == 0);
+    seedless_network_platform_init(&g_network_platform, environ_cb);
 
     snprintf(g_rom_path, sizeof g_rom_path, "%s", info->path);
 
@@ -1307,7 +1347,7 @@ bool retro_load_game(const struct retro_game_info *info)
 #if defined(SEEDLESS_JIT_PROFILE)
     jit_profile_reset();
 #endif
-    g_nds = nds_create(NULL, 0, 0);
+    g_nds = nds_create(&g_network_platform, 0, 0);
     if (!g_nds) {
         if (log_cb)
             log_cb(RETRO_LOG_ERROR, CORE_NAME ": nds_create failed\n");
@@ -1326,7 +1366,7 @@ bool retro_load_game(const struct retro_game_info *info)
         if (hz > 1.0)
             nds_set_pacer_rate(g_nds, hz);
     }
-    apply_clam_firmware_user();
+    apply_firmware_user();
     g_stylus_x = (float)(SEEDLESS_SCREEN_W / 2);
     g_stylus_y = (float)(SEEDLESS_SCREEN_H / 2);
     g_stylus_touching = 0;
@@ -1387,6 +1427,9 @@ bool retro_load_game_special(unsigned game_type,
 
 void retro_unload_game(void)
 {
+    seedless_network_set_enabled(0);
+    seedless_network_set_transport(0);
+    seedless_network_set_internet_enabled(0);
     close_microphone();
     seedless_mic_reset();
     if (!g_nds) {
@@ -1404,6 +1447,7 @@ void retro_unload_game(void)
     nds_signal_screen(g_nds);
     if (g_emu_running || g_emu_started)
         pthread_join(g_emu_thread, NULL);
+    seedless_network_shutdown();
 #if defined(SEEDLESS_JIT_PROFILE)
     report_jit_profile();
 #endif

@@ -143,6 +143,7 @@ void sched_scanline_event(void *machine, void *argument) {
     (void)argument;
 
     bus_t *bus = &((nds_t *)machine)->bus;
+    wifi_hle_tick(bus);
     unsigned char *bB  = (unsigned char *)&bus->io_mirror[1].dispstat;
     unsigned char *bA  = (unsigned char *)&bus->io_mirror[0].dispstat;
     arm_t *iB  = &((nds_t *)machine)->arm7;

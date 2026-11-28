@@ -65,4 +65,7 @@ typedef struct firmware_user_settings {
     uint8_t extended[0xfe - 0x78];
     uint8_t unmapped_4[0x100 - 0xfe];
 } firmware_user_settings_t;
+
+uint32_t firmware_crc16(uint32_t acc, const unsigned char *data,
+                        uint32_t count);
 #endif

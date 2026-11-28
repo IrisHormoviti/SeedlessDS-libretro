@@ -22,6 +22,7 @@ static void mark(spi_memory_t *m, uint32_t dir) {
 
 uint32_t spi_memory_transfer_byte(spi_memory_t *m, uint32_t value) {
 
+
     uint32_t state = m->state;
     if (state > 11) return value;
 

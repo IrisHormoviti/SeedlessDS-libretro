@@ -161,6 +161,7 @@ static const nds_platform_t platform_default = {
     { NULL, NULL, NULL, NULL, NULL, NULL },
     { NULL, NULL, NULL },
     NULL,
+    { NULL, NULL, NULL, NULL, NULL, NULL, NULL },
 };
 
 static const nds_platform_t *platform_active;
@@ -207,7 +208,7 @@ int platform_thread_create(void *thread, const void *attr, void *(*fn)(void *), 
     return p->threads.thread_create(p->user, thread, fn, arg);
 }
 
-void platform_set(const nds_platform_t *platform)
+void nds_platform_set(const nds_platform_t *platform)
 {
     platform_active = platform;
 }

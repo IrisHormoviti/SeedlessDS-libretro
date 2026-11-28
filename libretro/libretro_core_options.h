@@ -33,10 +33,71 @@ struct retro_core_option_v2_category option_cats_us[] = {
       "Advanced",
       "Threading, Lua and controller profile."
    },
+   {
+      "wireless",
+      "Wireless",
+      "Local multiplayer and Internet access through the HLE Wi-Fi adapter."
+   },
    { NULL, NULL, NULL },
 };
 
 struct retro_core_option_v2_definition option_defs_us[] = {
+   {
+      "seedlessds_local_wireless",
+      "Local Wireless Multiplayer",
+      NULL,
+      "Use the frontend's LAN or online multiplayer packet session for DS-DS wireless and Download Play traffic.",
+      NULL,
+      "wireless",
+      {
+         { "disabled", "Disabled" },
+         { "enabled", "Enabled" },
+         { NULL, NULL },
+      },
+      "enabled"
+   },
+   {
+      "seedlessds_local_wireless_transport",
+      "Local Wireless Transport",
+      NULL,
+      "Select the packet session used for DS-DS wireless and Download Play. Libretro Netpacket connects SeedlessDS peers. melonDS LAN discovers and joins the first melonDS LAN host on your local network.",
+      NULL,
+      "wireless",
+      {
+         { "libretro", "Libretro Netpacket" },
+         { "melonds-lan", "Join melonDS LAN session" },
+         { NULL, NULL },
+      },
+      "libretro"
+   },
+   {
+      "seedlessds_local_wireless_sync",
+      "Local Wireless Sync Mode",
+      NULL,
+      "Lockstep holds the emulated radio at MP command/reply boundaries up to 150 ms so latency-sensitive games stay connected over LAN. Realtime caps waits at 50 ms.",
+      NULL,
+      "wireless",
+      {
+         { "lockstep", "Lockstep (150 ms wait)" },
+         { "realtime", "Realtime (50 ms wait)" },
+         { NULL, NULL },
+      },
+      "lockstep"
+   },
+   {
+      "seedlessds_internet",
+      "Internet Access Point",
+      NULL,
+      "Provide an HLE access point and Rust user-mode NAT for compatible Nintendo WFC games.",
+      NULL,
+      "wireless",
+      {
+         { "disabled", "Disabled" },
+         { "enabled", "Enabled" },
+         { NULL, NULL },
+      },
+      "disabled"
+   },
 #ifdef SEEDLESS_GLES_COMPUTE
    {
       "seedlessds_renderer", "3D Renderer (Restart)", NULL,

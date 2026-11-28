@@ -4,6 +4,7 @@
 #include "hires_runtime.h"
 #include "blob_symbols.h"
 #include "seedlessds/nds.h"
+#include "seedlessds/platform.h"
 #include "seedlessds/script.h"
 #include "core/nds_state.h"
 #include "frontend/frontend.h"
@@ -19,7 +20,9 @@ nds_t *nds_create(const nds_platform_t *platform, uint32_t api_level,
     frontend_t *g = FRONTEND;
     uint64_t magic;
 
-    (void)platform;
+    /* This reconstruction has one process-wide machine. Keep its platform
+     * callbacks aligned with the active machine lifetime. */
+    nds_platform_set(platform);
 
     g->api_level = api_level;
     g->script_overrides_high = script_overrides_high;
@@ -44,6 +47,7 @@ void nds_destroy(nds_t *nds)
     jit_warm_cache_save();
     jit_warm_cache_clear();
     nds_subsystem_shutdown_release_objects();
+    nds_platform_set(NULL);
 }
 
 void nds_reset(nds_t *nds)

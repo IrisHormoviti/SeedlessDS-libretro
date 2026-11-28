@@ -3,6 +3,7 @@
 #include <setjmp.h>
 #include "hires_runtime.h"
 #include "seedlessds/nds.h"
+#include "seedlessds/platform.h"
 #include "blob_symbols.h"
 #include "cpu/jit-arm64/jit_hooks.h"
 #include "core/data_paths.h"
@@ -24,6 +25,7 @@ nds_t nds_machine __attribute__((aligned(0x4000)));
 #include "platform/android/audio.h"
 #include "frontend/archive/progress.h"
 #include "core_internals.h"
+#include "spi/firmware.h"
 #include "mem_access.h"
 static int (*core_mprotect)(void *, size_t, int);
 static int (*core_setjmp)(void *);
@@ -173,6 +175,7 @@ void nds_machine_reset(unsigned char *machine) {
     cart_t *e = &((nds_t *)machine)->cart;
     cart_backup_reset_zone_defaults(e);
     spi_reset(&((nds_t *)machine)->spi);
+    wifi_hle_reset(&((nds_t *)machine)->bus);
 
     spu_t *f = &((nds_t *)machine)->spu;
     spu_reset_slots_and_load_config(f);

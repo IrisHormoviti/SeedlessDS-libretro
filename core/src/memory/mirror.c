@@ -18,6 +18,8 @@
 #include "platform/android/audio.h"
 #include "core_internals.h"
 #include "mem_access.h"
+#include "seedlessds/platform.h"
+#include "spi/firmware.h"
 
 uint64_t mirror_hook_noop(uint64_t x0)
 {
@@ -584,6 +586,21 @@ int32_t mirror_memory_subsystem_create(uint8_t *param_1, uint8_t *param_2) {
             if (r < 0) {
                 p_memset(fw, 0, FIRMWARE_IMAGE_SIZE);
                 firmware_header_build((firmware_header_t *)fw);
+            }
+        }
+        {
+            uint8_t mac[6];
+            const nds_platform_network_t *network =
+                &nds_platform_default()->network;
+            if (network->wireless_get_local_mac &&
+                network->wireless_get_local_mac(
+                    nds_platform_default()->user, mac)) {
+                firmware_header_t *header = (firmware_header_t *)fw;
+                memcpy(header->mac_address, mac, sizeof(mac));
+                header->wifi_crc16 = (uint16_t)firmware_crc16(0,
+                    fw + FIRMWARE_WIFI_CALIBRATION_START,
+                    FIRMWARE_WIFI_CALIBRATION_END -
+                    FIRMWARE_WIFI_CALIBRATION_START);
             }
         }
     }

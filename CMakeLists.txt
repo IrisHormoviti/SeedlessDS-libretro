@@ -7,18 +7,11 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64"
    AND NOT CMAKE_C_COMPILER_TARGET MATCHES "aarch64")
-    if(SEEDLESS_ALLOW_NON_AARCH64)
-        message(WARNING
-            "Non-AArch64 build: GPU NEON / JIT will not work. "
-            "Stubs are for link experiments only.")
-    else()
-        message(FATAL_ERROR
-            "SeedlessDS-Core requires AArch64 (JIT + NEON).\n"
-            "Cross-compile example:\n"
-            "  make CROSS=aarch64-linux-gnu-\n"
-            "Or Android NDK arm64-v8a. "
-            "Override with -DSEEDLESS_ALLOW_NON_AARCH64=ON.")
-    endif()
+    message(FATAL_ERROR
+        "SeedlessDS-Core requires AArch64 (JIT + NEON).\n"
+        "Cross-compile example:\n"
+        "  make CROSS=aarch64-linux-gnu-\n"
+        "Or Android NDK arm64-v8a.")
 endif()
 
 set(SEEDLESS_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/core" CACHE PATH
@@ -33,13 +26,14 @@ endif()
 
 find_package(Threads REQUIRED)
 
-# Cross toolchains often lack a target libz; prefer a bundled static zlib then.
+# Cross toolchains often lack a target libz; Android NDKs ship one, so use it
+# when available and only fetch the bundled copy as a fallback.
 set(SEEDLESS_USE_BUNDLED_ZLIB OFF)
-if(CMAKE_CROSSCOMPILING OR SEEDLESS_FORCE_BUNDLED_ZLIB)
+if(SEEDLESS_FORCE_BUNDLED_ZLIB)
     set(SEEDLESS_USE_BUNDLED_ZLIB ON)
 else()
     find_package(ZLIB QUIET)
-    if(NOT ZLIB_FOUND)
+    if(NOT ZLIB_FOUND OR (CMAKE_CROSSCOMPILING AND NOT ANDROID))
         set(SEEDLESS_USE_BUNDLED_ZLIB ON)
     endif()
 endif()
@@ -55,17 +49,19 @@ if(SEEDLESS_USE_BUNDLED_ZLIB)
     )
     FetchContent_MakeAvailable(zlib)
     if(TARGET zlibstatic)
-        add_library(ZLIB::ZLIB ALIAS zlibstatic)
+        set(SEEDLESS_ZLIB_TARGET zlibstatic)
         target_include_directories(zlibstatic PUBLIC
             $<BUILD_INTERFACE:${zlib_SOURCE_DIR}>
             $<BUILD_INTERFACE:${zlib_BINARY_DIR}>)
         set(SEEDLESS_ZLIB_INCLUDE_DIRS "${zlib_SOURCE_DIR}" "${zlib_BINARY_DIR}")
     elseif(TARGET zlib)
-        add_library(ZLIB::ZLIB ALIAS zlib)
+        set(SEEDLESS_ZLIB_TARGET zlib)
         set(SEEDLESS_ZLIB_INCLUDE_DIRS "${zlib_SOURCE_DIR}" "${zlib_BINARY_DIR}")
     else()
         message(FATAL_ERROR "Bundled zlib did not create an expected target")
     endif()
+else()
+    set(SEEDLESS_ZLIB_TARGET ZLIB::ZLIB)
 endif()
 
 add_subdirectory("${SEEDLESS_CORE_DIR}/third_party" third_party)
@@ -91,7 +87,7 @@ target_sources(recon_fn PRIVATE
     "${SEEDLESS_CORE_DIR}/src/platform/android/audio.c")
 
 # Propagate third_party / zlib include dirs onto OBJECT sources.
-target_link_libraries(recon_fn PUBLIC seedless_lua seedless_unrar seedless_lzma ZLIB::ZLIB)
+target_link_libraries(recon_fn PUBLIC seedless_lua seedless_unrar seedless_lzma ${SEEDLESS_ZLIB_TARGET})
 
 option(SEEDLESS_JIT_PROFILE "Measure JIT block analysis in ROM replay benchmarks" OFF)
 if(SEEDLESS_JIT_PROFILE)
@@ -102,6 +98,8 @@ option(SEEDLESS_COMPUTE_PROFILE "Measure GLES upload, dispatch, readback, and co
 
 set(SEEDLESS_LIBRETRO_SOURCES
     libretro/libretro.c
+    libretro/network.c
+    libretro/melonds_lan.c
     libretro/opensl_stub.c
     libretro/gl_stubs.c
     libretro/android_compat.c
@@ -138,6 +136,39 @@ target_compile_definitions(seedlessds_libretro PRIVATE
     _GNU_SOURCE
     SEEDLESS_LIBRETRO=1
 )
+
+find_program(SEEDLESS_CARGO_EXECUTABLE cargo REQUIRED)
+set(SEEDLESS_RUST_TARGET "" CACHE STRING "Rust target triple for the user-mode NAT (defaults to the C target)")
+if(NOT SEEDLESS_RUST_TARGET)
+    if(ANDROID)
+        set(SEEDLESS_RUST_TARGET "aarch64-linux-android")
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64" OR CMAKE_C_COMPILER_TARGET MATCHES "aarch64")
+        set(SEEDLESS_RUST_TARGET "aarch64-unknown-linux-gnu")
+    else()
+        message(FATAL_ERROR "Set SEEDLESS_RUST_TARGET for the Rust NAT target")
+    endif()
+endif()
+set(SEEDLESS_NAT_MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/libretro/nat-rs/Cargo.toml")
+set(SEEDLESS_NAT_ARCHIVE "${CMAKE_CURRENT_BINARY_DIR}/nat-rs/${SEEDLESS_RUST_TARGET}/release/libseedlessds_nat.a")
+string(TOUPPER "${SEEDLESS_RUST_TARGET}" SEEDLESS_RUST_TARGET_ENV)
+string(REPLACE "-" "_" SEEDLESS_RUST_TARGET_ENV "${SEEDLESS_RUST_TARGET_ENV}")
+add_custom_command(
+    OUTPUT "${SEEDLESS_NAT_ARCHIVE}"
+    COMMAND "${CMAKE_COMMAND}" -E env
+        "CARGO_TARGET_${SEEDLESS_RUST_TARGET_ENV}_LINKER=${CMAKE_C_COMPILER}"
+        "${SEEDLESS_CARGO_EXECUTABLE}" build --release --offline
+        --manifest-path "${SEEDLESS_NAT_MANIFEST}"
+        --target "${SEEDLESS_RUST_TARGET}"
+        --target-dir "${CMAKE_CURRENT_BINARY_DIR}/nat-rs"
+    DEPENDS "${SEEDLESS_NAT_MANIFEST}" "${CMAKE_CURRENT_SOURCE_DIR}/libretro/nat-rs/Cargo.lock"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libretro/nat-rs/src/lib.rs"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    COMMENT "Building SeedlessDS Rust user-mode NAT"
+    VERBATIM
+)
+add_custom_target(seedlessds_nat_build DEPENDS "${SEEDLESS_NAT_ARCHIVE}")
+add_dependencies(seedlessds_libretro seedlessds_nat_build)
+target_link_libraries(seedlessds_libretro PRIVATE "${SEEDLESS_NAT_ARCHIVE}")
 if(SEEDLESS_JIT_PROFILE)
     target_compile_definitions(seedlessds_libretro PRIVATE SEEDLESS_JIT_PROFILE=1)
 endif()
@@ -155,7 +186,7 @@ target_link_libraries(seedlessds_libretro PRIVATE
     seedless_lua
     seedless_unrar
     seedless_lzma
-    ZLIB::ZLIB
+    ${SEEDLESS_ZLIB_TARGET}
     Threads::Threads
     m
     dl
@@ -323,3 +354,7 @@ endif()
 
 install(TARGETS seedlessds_libretro LIBRARY DESTINATION lib/libretro)
 install(FILES seedlessds_libretro.info DESTINATION share/libretro/info OPTIONAL)
+# Android RetroArch installs manually staged cores with an Android suffix.
+# Keep the matching metadata basename so content extension filtering survives.
+install(FILES seedlessds_libretro.info DESTINATION share/libretro/info
+    RENAME seedlessds_libretro_android.info OPTIONAL)

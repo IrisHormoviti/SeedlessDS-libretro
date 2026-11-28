@@ -714,9 +714,7 @@ void io7_write16(void *ctx, uint32_t reg, uint32_t val)
         wr16(((bus_t *)c)->arm7_io_scratch + (reg & 0x3fff), val);
         return;
     }
-    if ((reg & 0x3fff) == 0x158 && (val & 0x3000) == 0x1000)
-        ((bus_t *)c)->wifi_regs[0x400 + (v16 & 0x7f)] = ((bus_t *)c)->wifi_regs[0x15a];
-    wr16(((bus_t *)c)->wifi_regs + (reg & 0x3fff), val);
+    wifi_mmio_write16((bus_t *)ctx, reg & 0x3fffu, (uint16_t)val);
 }
 
 #define CHANNEL    0xfd368

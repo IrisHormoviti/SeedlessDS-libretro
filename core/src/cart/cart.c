@@ -477,6 +477,13 @@ uint64_t cart_boot_from_header(cart_t *ctx) {
         uint32_t k = util_crc32_buffer_padded(rom, cfg->size);
         ent = (game_database_entry_t *)util_bsearch_key_by_id(&ctx->database[0], k);
         if (ent == 0) {
+            /* melonDS ROMList: AB3E (Mario Hoops 3 on 3) uses 64 KiB EEPROM. */
+            if (code == 0x45334241u) {
+                void *b = ((fn_malloc)sym_libc_malloc)(0x10000);
+                ctx->backup_data = (uint8_t *)b;
+                spi_memory_mount(stream, 2, (unsigned char *)b, 0x10000, path, 0, dsv);
+                goto follows;
+            }
             void *b = ((fn_malloc)sym_libc_malloc)(0x80000);
             ctx->backup_data = (uint8_t *)b;
             spi_memory_mount(stream, 1, (unsigned char *)b, 0x80000, path, 0, dsv);

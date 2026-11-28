@@ -54,9 +54,13 @@ static void notify(arm_t *cpu, uint32_t bit) {
 static void check_keycnt(const uint8_t *reg, arm_t *cpu, uint32_t keys) {
     uint32_t cnt = rd16(reg + 2);
     if (!(cnt & (1u << 14))) return;
-    uint32_t q = (keys & cnt) & 0x3ffu;
-    if (cnt & (1u << 15)) { if (q == 0) return; }
-    else                  { if (q != keys) return; }
+    uint32_t selected = cnt & 0x3ffu;
+    uint32_t pressed = keys & selected;
+    if (cnt & (1u << 15)) {
+        if (!selected || pressed != selected) return;
+    } else if (!pressed) {
+        return;
+    }
     notify(cpu, 0x1000);
 }
 
