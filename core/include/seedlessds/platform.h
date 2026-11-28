@@ -121,22 +121,25 @@ typedef struct nds_platform_network {
     int (*wireless_receive)(void *user, nds_wireless_rx_kind_t kind,
                             void *frame, size_t capacity,
                             uint64_t *timestamp);
-    /* Blocking client-side lockstep receive for the next host packet
+    /* Client-side receive (poll when wait is zero) for the next host packet
      * (Beacon, MP CMD, or MP ACK) in FIFO order. Returns packet bytes,
      * or 0 on timeout/inactive. */
     int (*wireless_receive_host_packet)(void *user, void *frame, size_t capacity,
                                         uint64_t *timestamp,
-                                        nds_wireless_rx_kind_t *kind);
+                                        nds_wireless_rx_kind_t *kind, int wait);
     /* Collect timestamp-matched MP replies into 8192-byte slots indexed by
-     * (AID - 1). Each populated slot contains a DS TX header and 802.11 frame. */
+     * (AID - 1). Poll the queue immediately when wait is zero. Each populated
+     * slot contains a DS TX header and 802.11 frame. Report explicit empty
+     * replies in unavailable so they remain failed AIDs in the host ACK. */
     uint16_t (*wireless_collect_replies)(void *user, void *frame,
                                          size_t capacity, uint64_t timestamp,
-                                         uint16_t aid_mask);
+                                         uint16_t aid_mask, int wait,
+                                         uint16_t *unavailable);
     /* Wait at a client-side MP transaction boundary for its host ACK. The
      * timestamp is copied from the host CMD, so a delayed ACK from a different
      * exchange cannot release this wait. */
     int (*wireless_wait_for_mp_ack)(void *user, uint64_t timestamp);
-    /* Allow the client to limit emulated runahead after a successful MP ACK. */
+    /* Enable adaptive host reply polling and client runahead for netpacket. */
     int (*wireless_adaptive_pacing)(void *user);
     int (*ethernet_enabled)(void *user);
     int (*ethernet_send)(void *user, const void *frame, size_t length);

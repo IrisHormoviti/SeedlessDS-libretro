@@ -664,27 +664,32 @@ static int wireless_receive(void *user, nds_wireless_rx_kind_t kind,
 static int wireless_adaptive_pacing(void *user)
 {
     (void)user;
-    return atomic_load(&sync_mode) == SEEDLESS_WIRELESS_SYNC_ADAPTIVE;
+    return atomic_load(&sync_mode) == SEEDLESS_WIRELESS_SYNC_ADAPTIVE &&
+        !atomic_load(&melonds_transport) && seedless_network_session_active();
 }
 
 static uint16_t wireless_collect_replies(void *user, void *data,
                                          size_t capacity, uint64_t timestamp,
-                                         uint16_t aid_mask)
+                                         uint16_t aid_mask, int wait,
+                                         uint16_t *unavailable)
 {
     uint8_t *slots = (uint8_t *)data;
     uint16_t received = 0;
+    uint16_t refused = 0;
     unsigned pending;
     unsigned generation;
     struct timespec wait_start, wait_end;
     int did_wait = 0;
     int timed_out = 0;
     (void)user;
+    if (unavailable)
+        *unavailable = 0;
     if (!data || capacity < 15u * 8192u)
         return 0;
     pthread_mutex_lock(&queue_mutex);
     generation = session_generation;
-    if (aid_mask && !atomic_load(&melonds_transport) && session_started &&
-        wifi_enabled) {
+    if (wait && aid_mask && !atomic_load(&melonds_transport) &&
+        session_started && wifi_enabled) {
         if (!mp_reply_wait.initialized ||
             mp_reply_wait.timestamp != timestamp ||
             mp_reply_wait.generation != generation) {
@@ -710,12 +715,20 @@ static uint16_t wireless_collect_replies(void *user, void *data,
             rx_read = (rx_read + 1u) % WIFI_PACKET_QUEUE;
             rx_count--;
             if (packet.kind == NDS_WIRELESS_TX_CLIENT_REPLY) {
-                if (aid_mask && packet.timestamp == timestamp && packet.aid > 0 &&
-                    packet.aid < 16 && (aid_mask & (1u << packet.aid)) &&
-                    packet.length > 0 && packet.length <= 8192u) {
+                if (packet.timestamp != timestamp || packet.aid == 0 ||
+                    packet.aid >= 16 || !(aid_mask & (1u << packet.aid)))
+                    continue;
+                uint16_t aid = (uint16_t)(1u << packet.aid);
+                if (packet.length == 0) {
+                    refused |= aid;
+                    continue;
+                }
+                if (packet.length >= 36u &&
+                    ((size_t)packet.data[10] | ((size_t)packet.data[11] << 8)) ==
+                        packet.length - 12u) {
                     memcpy(slots + (packet.aid - 1u) * 8192u,
                            packet.data, packet.length);
-                    received |= (uint16_t)(1u << packet.aid);
+                    received |= aid;
                 }
             } else {
                 rx_queue[rx_write] = packet;
@@ -727,7 +740,7 @@ static uint16_t wireless_collect_replies(void *user, void *data,
         /* Keep the guest at this radio transaction boundary until the remote
          * replies arrive. The frontend continues pumping netpacket while the
          * emulation thread waits here. MelonDS LAN keeps its own timing path. */
-        if (!aid_mask || (received & aid_mask) == aid_mask ||
+        if (!wait || ((received | refused) & aid_mask) == aid_mask ||
             !mp_reply_wait.initialized || mp_reply_wait.expired ||
             !session_started || !wifi_enabled ||
             session_generation != generation)
@@ -762,7 +775,7 @@ static uint16_t wireless_collect_replies(void *user, void *data,
         network_diag.mp_reply_wait_total_us += blocked_us;
         if (blocked_us > network_diag.mp_reply_wait_max_us)
             network_diag.mp_reply_wait_max_us = blocked_us;
-        if (timed_out && (received & aid_mask) != aid_mask) {
+        if (timed_out && ((received | refused) & aid_mask) != aid_mask) {
             network_diag.mp_reply_wait_timeouts++;
         } else {
             uint64_t prev = atomic_load(&mp_rtt_ewma_us);
@@ -770,6 +783,8 @@ static uint16_t wireless_collect_replies(void *user, void *data,
         }
     }
     pthread_mutex_unlock(&queue_mutex);
+    if (unavailable)
+        *unavailable = refused & (uint16_t)~received;
     return received;
 }
 
@@ -855,7 +870,7 @@ static int wireless_wait_for_mp_ack(void *user, uint64_t timestamp)
 
 static int wireless_receive_host_packet(void *user, void *data, size_t capacity,
                                         uint64_t *timestamp,
-                                        nds_wireless_rx_kind_t *kind)
+                                        nds_wireless_rx_kind_t *kind, int wait)
 {
     unsigned generation;
     struct timespec deadline;
@@ -930,7 +945,7 @@ static int wireless_receive_host_packet(void *user, void *data, size_t capacity,
             pthread_mutex_unlock(&queue_mutex);
             return (int)matched.length;
         }
-        if (timed_out ||
+        if (!wait || timed_out ||
             atomic_load(&sync_mode) == SEEDLESS_WIRELESS_SYNC_REALTIME)
             break;
         if (!did_wait) {

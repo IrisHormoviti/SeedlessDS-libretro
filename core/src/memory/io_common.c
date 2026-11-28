@@ -23,6 +23,8 @@
 #define WIFI_SCHED_CYCLES_PER_SEC UINT64_C(67027964)
 #define WIFI_TICK_MIN_CYCLES UINT64_C(67028)  /* 1000 us at 67.027964 MHz */
 #define WIFI_MP_FRAME_US 16700u
+#define WIFI_MP_FRAME_MARGIN_US 2000u
+#define WIFI_MP_REPLY_WINDOW_US 4000u
 #define WIFI_BEACON_MS_CYCLES UINT64_C(68637) /* 1024 us at 67.027964 MHz */
 static const uint8_t ap_mac[6] = { 0x00, 0xf0, 0x77, 0x77, 0x77, 0x77 };
 static void wifi_ap_management(bus_t *bus, const uint8_t *packet, size_t packet_len);
@@ -49,12 +51,36 @@ static struct {
     uint64_t us_compare;
     uint64_t us_timestamp;
     uint64_t next_sync;
+    uint64_t client_poll_until;
+    uint64_t last_mp_success;
+    uint64_t us_fraction;
+    uint32_t mp_command_airtime;
     uint32_t cmd_counter;
     uint32_t client_sync_timeouts;
     uint16_t random;
+    uint16_t mp_unavailable;
+    uint8_t association_aid;
     uint8_t block_beacon_irq14;
     uint8_t is_mp_client;
+    uint8_t mp_frame_paced;
 } wifi_hle_ext;
+
+static struct {
+    uint8_t data[8192];
+    uint64_t timestamp;
+    nds_wireless_rx_kind_t kind;
+    int bytes;
+} wifi_mp_host_packet;
+
+static void wifi_leave_mp_client(void)
+{
+    wifi_hle_ext.is_mp_client = 0;
+    wifi_hle_ext.association_aid = 0;
+    wifi_hle_ext.next_sync = 0;
+    wifi_hle_ext.client_poll_until = 0;
+    wifi_hle_ext.client_sync_timeouts = 0;
+    wifi_mp_host_packet.bytes = 0;
+}
 
 static struct {
     uint64_t tx;
@@ -568,6 +594,16 @@ static void wifi_power_tick(bus_t *bus, uint64_t elapsed_cycles)
     }
 }
 
+static uint32_t wifi_mp_command_airtime(const uint8_t *packet)
+{
+    uint16_t client_time = wifi_rd16(packet + 36u);
+    uint16_t client_mask = wifi_rd16(packet + 38u) & 0xfffeu;
+    uint32_t frame_time = (uint32_t)wifi_rd16(packet + 10u) *
+        (packet[8] == 0x14u ? 4u : 8u);
+    return frame_time + 112u + (client_time + 10u) *
+        (uint32_t)__builtin_popcount((unsigned)client_mask);
+}
+
 static unsigned wifi_preamble_length(bus_t *bus)
 {
     return (wifi_rd16(WIFI_REG(bus, 0x0bc)) & 4u) ? 96u : 192u;
@@ -962,10 +998,18 @@ static void wifi_tx_slot(bus_t *bus, unsigned slot, unsigned reg, unsigned kind)
         if (slot == 4u && (fc & 0x00fcu) == 0x0080u)
             wifi_diag.tx_beacon++;
         if (slot != 4u && (fc & 0x00ffu) == 0x00c0u && wifi_hle_ext.is_mp_client) {
-            wifi_hle_ext.is_mp_client = 0;
-            wifi_hle_ext.next_sync = 0;
+            wifi_leave_mp_client();
         }
         timestamp = wifi_hle_ext.us_timestamp;
+        if (kind == NDS_WIRELESS_TX_HOST_COMMAND && bus->machine) {
+            uint64_t cycles = bus->machine->sched.cycles;
+            uint64_t previous = wifi_rd64(wifi_hle_state(bus) + 4u);
+            if (cycles >= previous) {
+                uint64_t scaled = (cycles - previous) * UINT64_C(1000000) +
+                    wifi_hle_ext.us_fraction;
+                timestamp += scaled / WIFI_SCHED_CYCLES_PER_SEC;
+            }
+        }
         sent = net->wireless_send(nds_platform_default()->user,
             (nds_wireless_tx_kind_t)kind, packet, 12u + length,
             timestamp, wifi_rd16(WIFI_REG(bus, 0x028)) & 0x0fu);
@@ -978,6 +1022,8 @@ static void wifi_tx_slot(bus_t *bus, unsigned slot, unsigned reg, unsigned kind)
         packet[9] = 6u;
         wifi_ap_send(bus, packet, 12u + length);
     } else if (kind == NDS_WIRELESS_TX_HOST_COMMAND && length >= 28u) {
+        wifi_hle_ext.mp_unavailable = 0;
+        wifi_hle_ext.mp_command_airtime = wifi_mp_command_airtime(packet);
         wifi_wr64(wifi_hle_state(bus) + 20u, timestamp);
         wifi_wr16(wifi_hle_state(bus) + 28u, wifi_rd16(packet + 12u + 26u) & 0xfffeu);
         wifi_hle_state(bus)[1] = wifi_rd16(wifi_hle_state(bus) + 28u) != 0;
@@ -1186,10 +1232,13 @@ static int wifi_mp_client_reply(bus_t *bus, const uint8_t *command,
     if (!net->wireless_send)
         return 0;
     if (!aid || !(mask & (1u << aid))) {
-        /* melonDS emits an empty MP reply for a client outside the host mask. */
+        /* An associated station can decline a poll while the guest AID is
+         * unset. Identify that empty response using the association result. */
+        uint16_t associated = wifi_hle_ext.association_aid;
+        uint16_t unavailable = (mask & (1u << associated)) ? associated : 0;
         wifi_diag.tx_mp_reply++;
         net->wireless_send(nds_platform_default()->user,
-            NDS_WIRELESS_TX_CLIENT_REPLY, NULL, 0, timestamp, 0);
+            NDS_WIRELESS_TX_CLIENT_REPLY, NULL, 0, timestamp, unavailable);
         return 0;
     }
 
@@ -1263,25 +1312,58 @@ static int wifi_mp_client_reply(bus_t *bus, const uint8_t *command,
     return 1;
 }
 
+static int wifi_mp_frame_interval(uint64_t timestamp)
+{
+    if (!wifi_hle_ext.last_mp_success || timestamp <= wifi_hle_ext.last_mp_success)
+        return 0;
+    uint64_t interval = timestamp - wifi_hle_ext.last_mp_success;
+    return interval >= WIFI_MP_FRAME_US - WIFI_MP_FRAME_MARGIN_US &&
+        interval <= WIFI_MP_FRAME_US + WIFI_MP_FRAME_MARGIN_US;
+}
+
 static void wifi_mp_collect_replies(bus_t *bus)
 {
     const nds_platform_network_t *net = &nds_platform_default()->network;
     uint16_t received;
+    uint16_t unavailable = 0;
     uint8_t *state = wifi_hle_state(bus);
     uint8_t *ram = bus->arm7_io_scratch;
     uint16_t pending;
     uint64_t timestamp;
+    uint64_t now = wifi_hle_ext.us_timestamp;
+    uint64_t elapsed;
+    int single_reply;
+    int within_reply_window;
+    int wait = 1;
+
     if (!state[1]) {
         if (net->wireless_collect_replies)
             net->wireless_collect_replies(nds_platform_default()->user,
-                wifi_mp_reply_slots, sizeof(wifi_mp_reply_slots), 0, 0);
+                wifi_mp_reply_slots, sizeof(wifi_mp_reply_slots), 0, 0, 0, NULL);
         return;
     }
     pending = wifi_rd16(state + 28u);
     timestamp = wifi_rd64(state + 20u);
+    elapsed = now >= timestamp ? now - timestamp : 0;
+    if (elapsed < wifi_hle_ext.mp_command_airtime)
+        return;
+    within_reply_window = elapsed < WIFI_MP_REPLY_WINDOW_US;
+    single_reply = pending && !(pending & (pending - 1u));
+    /* During frame-paced two-player exchanges, overlap the existing radio
+     * reply window with transport latency. Keep the full blocking wait at the
+     * end of the window, and collect any reply already available immediately. */
+    if (within_reply_window && single_reply &&
+        (!(wifi_rd16(WIFI_REG(bus, 0x0ee)) & 1u) ||
+         wifi_hle_ext.cmd_counter >= WIFI_MP_REPLY_WINDOW_US - elapsed) &&
+        wifi_hle_ext.mp_frame_paced && wifi_mp_frame_interval(timestamp) &&
+        net->wireless_adaptive_pacing &&
+        net->wireless_adaptive_pacing(nds_platform_default()->user))
+        wait = 0;
     received = net->wireless_collect_replies ?
         net->wireless_collect_replies(nds_platform_default()->user,
-            wifi_mp_reply_slots, sizeof(wifi_mp_reply_slots), timestamp, pending) : 0;
+            wifi_mp_reply_slots, sizeof(wifi_mp_reply_slots), timestamp,
+            pending & (uint16_t)~wifi_hle_ext.mp_unavailable, wait, &unavailable) : 0;
+    wifi_hle_ext.mp_unavailable |= unavailable;
     for (unsigned aid = 1; aid < 16; aid++)
         if (received & (1u << aid))
             wifi_diag.rx_mp_reply++;
@@ -1300,8 +1382,8 @@ static void wifi_mp_collect_replies(bus_t *bus)
     /* Return the hardware MP acknowledgement after replies arrive, or when
      * the peers have had time to answer over a frontend packet session. */
     {
-        uint64_t now = wifi_hle_ext.us_timestamp;
-        if (!pending || (now >= timestamp && now - timestamp >= UINT64_C(4000))) {
+        if (!pending || pending == wifi_hle_ext.mp_unavailable ||
+            !within_reply_window) {
             uint8_t ack[12u + 32u] = {0};
             uint8_t *frame = ack + 12u;
             uint16_t descriptor = wifi_rd16(WIFI_REG(bus, 0x090));
@@ -1339,6 +1421,10 @@ static void wifi_mp_collect_replies(bus_t *bus)
                 net->wireless_send(nds_platform_default()->user,
                     NDS_WIRELESS_TX_FRAME, ack, sizeof(ack), timestamp,
                     wifi_rd16(WIFI_REG(bus, 0x028)) & 0x0fu);
+            int successful_single_reply = !pending && single_reply;
+            wifi_hle_ext.mp_frame_paced = successful_single_reply &&
+                wifi_mp_frame_interval(timestamp);
+            wifi_hle_ext.last_mp_success = successful_single_reply ? timestamp : 0;
             wifi_finish_mp_command(bus, pending);
         }
     }
@@ -1406,13 +1492,16 @@ static void wifi_receive_one(bus_t *bus, nds_wireless_rx_kind_t kind)
             }
             if (frame_type == 0x0010u && bytes >= 12 + 30) {
                 uint16_t aid = wifi_rd16(packet + 12u + 24u + 4u) & 0x3fffu;
-                if (aid) {
+                if (aid && aid < 16 && !wifi_rd16(packet + 12u + 26u)) {
                     uint32_t frame_dur = (uint32_t)wifi_rd16(packet + 10u) *
                         (packet[8] == 0x14u ? 4u : 8u);
                     wifi_hle_ext.is_mp_client = 1u;
+                    wifi_hle_ext.association_aid = (uint8_t)aid;
                     wifi_hle_ext.client_sync_timeouts = 0;
+                    wifi_mp_host_packet.bytes = 0;
                     wifi_hle_ext.us_timestamp = timestamp;
                     wifi_hle_ext.next_sync = timestamp + frame_dur;
+                    wifi_hle_ext.client_poll_until = 0;
                 }
             }
         }
@@ -1457,9 +1546,9 @@ static uint16_t wifi_client_deliver_rx(bus_t *bus, uint8_t *packet, int bytes,
 
 static void wifi_receive_host_lockstep(bus_t *bus)
 {
-    uint8_t packet[8192];
-    uint64_t timestamp = 0;
-    nds_wireless_rx_kind_t kind = NDS_WIRELESS_RX_FRAME;
+    uint8_t *packet = wifi_mp_host_packet.data;
+    uint64_t timestamp;
+    nds_wireless_rx_kind_t kind;
     const nds_platform_network_t *net = &nds_platform_default()->network;
     uint16_t flags;
     int bytes;
@@ -1471,42 +1560,51 @@ static void wifi_receive_host_lockstep(bus_t *bus)
         !(wifi_rd16(WIFI_REG(bus, 0x030)) & 0x8000u))
         return;
 
-    bytes = net->wireless_receive_host_packet(
-        nds_platform_default()->user, packet, sizeof(packet), &timestamp, &kind);
-    if (bytes <= 0) {
-        wifi_hle_ext.next_sync = wifi_hle_ext.us_timestamp + 20000u;
-        if (++wifi_hle_ext.client_sync_timeouts >= 10u) {
-            wifi_hle_ext.is_mp_client = 0;
-            wifi_hle_ext.next_sync = 0;
+    if (!wifi_mp_host_packet.bytes) {
+        int wait = wifi_hle_ext.us_timestamp >= wifi_hle_ext.client_poll_until ||
+            !net->wireless_adaptive_pacing ||
+            !net->wireless_adaptive_pacing(nds_platform_default()->user);
+        bytes = net->wireless_receive_host_packet(
+            nds_platform_default()->user, packet, sizeof(wifi_mp_host_packet.data),
+            &wifi_mp_host_packet.timestamp, &wifi_mp_host_packet.kind, wait);
+        if (bytes <= 0) {
+            if (!wait && !bytes)
+                return;
+            wifi_hle_ext.next_sync = wifi_hle_ext.us_timestamp + 20000u;
+            if (++wifi_hle_ext.client_sync_timeouts >= 10u)
+                wifi_leave_mp_client();
+            return;
         }
+        wifi_mp_host_packet.bytes = bytes;
+    }
+    timestamp = wifi_mp_host_packet.timestamp;
+    if (timestamp > wifi_hle_ext.us_timestamp) {
+        /* The host is ahead in emulated time. Let the guest execute until the
+         * packet is due, keeping the rest of the receive queue in order. */
+        wifi_hle_ext.next_sync = timestamp;
         return;
     }
+    wifi_hle_ext.client_poll_until = 0;
+    kind = wifi_mp_host_packet.kind;
+    bytes = wifi_mp_host_packet.bytes;
+    wifi_mp_host_packet.bytes = 0;
 
     flags = wifi_client_deliver_rx(bus, packet, bytes, kind);
     if (bytes >= 12 + 24) {
         uint16_t fc = wifi_rd16(packet + 12u);
         uint16_t frame_type = fc & 0x00ffu;
         if (frame_type == 0x00c0u) {
-            wifi_hle_ext.is_mp_client = 0;
-            wifi_hle_ext.next_sync = 0;
+            wifi_leave_mp_client();
             return;
         }
-        uint64_t rx_ts = timestamp > wifi_hle_ext.us_timestamp ?
-            timestamp : wifi_hle_ext.us_timestamp;
+        uint64_t rx_ts = wifi_hle_ext.us_timestamp;
         uint32_t frame_dur = (uint32_t)wifi_rd16(packet + 10u) *
             (packet[8] == 0x14u ? 4u : 8u);
         uint64_t next_sync = rx_ts + frame_dur;
         if (kind == NDS_WIRELESS_RX_HOST_COMMAND && bytes >= 12 + 28 &&
             (flags & 0x800fu) == 0x800cu) {
             wifi_mp_client_reply(bus, packet, (size_t)bytes, timestamp);
-            uint16_t client_time = wifi_rd16(packet + 12u + 24u);
-            uint16_t client_mask = wifi_rd16(packet + 12u + 26u) & 0xfffeu;
-            uint32_t num_clients = 0;
-            for (unsigned i = 1; i < 16; i++) {
-                if (client_mask & (1u << i))
-                    num_clients++;
-            }
-            next_sync += 112u + ((uint32_t)client_time + 10u) * num_clients;
+            next_sync = rx_ts + wifi_mp_command_airtime(packet);
         } else if (wifi_is_wire_mp_ack(packet, bytes)) {
             uint32_t runahead = 0;
             memcpy(&runahead, packet, sizeof(runahead));
@@ -1519,8 +1617,12 @@ static void wifi_receive_host_lockstep(bus_t *bus)
                 net->wireless_adaptive_pacing(nds_platform_default()->user))
                 runahead = WIFI_MP_FRAME_US;
             next_sync += runahead;
+            /* After a successful ACK the client can execute while listening
+             * for the next command. Bound drift against host time, even when
+             * successive packets arrive late. Never speculate on an ACK. */
+            if (!wifi_rd16(packet + 12u + 26u))
+                wifi_hle_ext.client_poll_until = timestamp + WIFI_MP_FRAME_US;
         }
-        wifi_hle_ext.us_timestamp = rx_ts;
         wifi_hle_ext.next_sync = next_sync;
     }
 }
@@ -1568,10 +1670,15 @@ void wifi_hle_tick(bus_t *bus)
     uint64_t previous = wifi_rd64(wifi_hle_state(bus) + 4u);
     uint64_t elapsed_cycles;
     uint64_t elapsed_us;
-    if (cycles - previous < WIFI_TICK_MIN_CYCLES)
+    /* Back-to-back multiplayer slots are shorter than a millisecond. */
+    if (cycles >= previous && cycles - previous < WIFI_TICK_MIN_CYCLES &&
+        !wifi_hle_ext.is_mp_client && !wifi_hle_state(bus)[1])
         return;
-    elapsed_cycles = (cycles >= previous) ? (cycles - previous) : 0;
-    elapsed_us = elapsed_cycles * UINT64_C(1000000) / WIFI_SCHED_CYCLES_PER_SEC;
+    elapsed_cycles = cycles >= previous ? cycles - previous : 0;
+    uint64_t scaled = elapsed_cycles * UINT64_C(1000000) +
+        (cycles >= previous ? wifi_hle_ext.us_fraction : 0);
+    elapsed_us = scaled / WIFI_SCHED_CYCLES_PER_SEC;
+    wifi_hle_ext.us_fraction = scaled % WIFI_SCHED_CYCLES_PER_SEC;
     wifi_hle_ext.us_timestamp += elapsed_us;
     if (cycles >= previous) {
         wifi_rx_progress(bus, elapsed_cycles);
@@ -1613,6 +1720,7 @@ void wifi_hle_reset(bus_t *bus)
     memset(&wifi_diag, 0, sizeof(wifi_diag));
     memset(&wifi_rx_transfer, 0, sizeof(wifi_rx_transfer));
     memset(&wifi_hle_ext, 0, sizeof(wifi_hle_ext));
+    wifi_mp_host_packet.bytes = 0;
     wifi_hle_ext.random = 1u;
     memset(WIFI_HLE_TIMER_STATE(bus), 0, 32u);
     (bus->wifi_regs + 0x400u)[0x00] = 0x6d;
@@ -1700,9 +1808,7 @@ void wifi_mmio_write16(bus_t *bus, uint32_t off, uint16_t value)
                 for (unsigned i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++)
                     wifi_wr16(WIFI_REG(bus, defaults[i].reg), defaults[i].value);
                 wifi_hle_ext.block_beacon_irq14 = 0;
-                wifi_hle_ext.is_mp_client = 0;
-                wifi_hle_ext.next_sync = 0;
-                wifi_hle_ext.client_sync_timeouts = 0;
+                wifi_leave_mp_client();
                 wifi_rx_transfer.active = 0;
                 wifi_hle_state(bus)[1] = 0;
                 wifi_wr16(wifi_hle_state(bus) + 30u, 0xffffu);
@@ -1874,9 +1980,7 @@ void wifi_mmio_write16(bus_t *bus, uint32_t off, uint16_t value)
             if (!(mid & 1u) && nds_platform_default()->network.wireless_start)
                 nds_platform_default()->network.wireless_start(nds_platform_default()->user);
             else if ((mid & 1u) && nds_platform_default()->network.wireless_stop) {
-                wifi_hle_ext.is_mp_client = 0;
-                wifi_hle_ext.next_sync = 0;
-                wifi_hle_ext.client_sync_timeouts = 0;
+                wifi_leave_mp_client();
                 nds_platform_default()->network.wireless_stop(nds_platform_default()->user);
             }
             return;
