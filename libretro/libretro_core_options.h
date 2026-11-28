@@ -74,16 +74,16 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "seedlessds_local_wireless_sync",
       "Local Wireless Sync Mode",
       NULL,
-      "Adaptive delivers client MP acknowledgements locally with exact 16.7 ms pacing while keeping host replies lossless. Strict Lockstep uses full wire ACK lockstep for maximum compatibility. Realtime caps waits at 50 ms.",
+      "Strict Lockstep waits for every authentic wire MP command, reply and ACK (most compatible, default). Adaptive (experimental) delivers client MP ACKs locally with 16.7 ms pacing to cut latency. Realtime caps waits at 50 ms.",
       NULL,
       "wireless",
       {
-         { "adaptive", "Adaptive (Fast, Local ACK)" },
-         { "lockstep", "Strict Lockstep (Compatibility)" },
+         { "lockstep", "Strict Lockstep (Default, Compatible)" },
+         { "adaptive", "Adaptive (Experimental, Local ACK)" },
          { "realtime", "Realtime (50 ms wait)" },
          { NULL, NULL },
       },
-      "adaptive"
+      "lockstep"
    },
    {
       "seedlessds_internet",

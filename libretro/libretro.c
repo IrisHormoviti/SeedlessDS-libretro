@@ -1010,7 +1010,7 @@ void retro_run(void)
                "melonds-lan") == 0);
     {
         const char *sync_opt = opt_value("seedlessds_local_wireless_sync",
-                                         "adaptive");
+                                         "lockstep");
         int sync_mode = 0;
         if (strcmp(sync_opt, "adaptive") == 0)
             sync_mode = 2;
@@ -1436,7 +1436,7 @@ bool retro_load_game(const struct retro_game_info *info)
                "melonds-lan") == 0);
     {
         const char *sync_opt = opt_value("seedlessds_local_wireless_sync",
-                                         "adaptive");
+                                         "lockstep");
         int sync_mode = 0;
         if (strcmp(sync_opt, "adaptive") == 0)
             sync_mode = 2;
