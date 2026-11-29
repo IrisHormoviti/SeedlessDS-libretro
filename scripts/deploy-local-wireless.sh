@@ -65,10 +65,7 @@ for tool in cmake make adb ssh sshpass scp sha256sum file strings timeout; do
 done
 [[ -d "$CLAMOS_ROOT/output/clam-rgds-plus" ]] || { echo "ClamOS Buildroot output missing: $CLAMOS_ROOT/output/clam-rgds-plus" >&2; exit 1; }
 
-if [[ -z "${CLAMOS_PASSWORD:-}" ]]; then
-    read -rsp "SSH password for ${CLAMOS_USER}@${CLAMOS_HOST}: " CLAMOS_PASSWORD
-    printf '\n'
-fi
+CLAMOS_PASSWORD=${CLAMOS_PASSWORD:-clam}
 export SSHPASS=$CLAMOS_PASSWORD
 SSH=(sshpass -e ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6)
 SCP=(sshpass -e scp -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6)

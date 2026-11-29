@@ -19,7 +19,7 @@ extern int32_t seedless_nat_input(void *ctx, const uint8_t *data, size_t len);
 extern int32_t seedless_nat_receive(void *ctx, uint8_t *out, size_t capacity);
 
 #define WIFI_PACKET_CAPACITY 8192u
-#define WIFI_PACKET_QUEUE 32u
+#define WIFI_PACKET_QUEUE 64u
 #define WIFI_WIRE_MAGIC 0x534c4453u /* "SDLS" */
 /* Emulated DS radio replies are expected immediately. Lockstep mode holds the
  * emulation thread longer at MP radio boundaries so latency-sensitive titles

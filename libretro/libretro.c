@@ -1063,7 +1063,7 @@ void retro_run(void)
             break;
         if (seedless_network_has_pending_tx())
             continue;
-        usleep(seedless_network_is_waiting() ? 50u : 200u);
+        usleep((net_active || seedless_network_is_waiting()) ? 50u : 200u);
     }
     seedless_network_pump();
     if (net_active || g_pace_profile_enabled) {

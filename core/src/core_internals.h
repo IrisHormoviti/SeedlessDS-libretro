@@ -94,6 +94,7 @@ void dma_transfer_end_event(void *unused, void *argument);
 void sched_event_insert(void *obj, void *argument);
 void wifi_hle_tick(bus_t *bus);
 void wifi_hle_reset(bus_t *bus);
+int wifi_hle_mp_busy(void);
 void wifi_mmio_write16(bus_t *bus, uint32_t offset, uint16_t value);
 void * sched_init(sched_t *obj, unsigned char *ctx);
 void sched_scanline_event(void *machine, void *argument);

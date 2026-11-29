@@ -115,7 +115,8 @@ L8f8:
 
 L928:
     if (w20 == 0) {
-        nds_platform_default()->threads.sleep_us(w21 / 3u);
+        if (!wifi_hle_mp_busy())
+            nds_platform_default()->threads.sleep_us(w21 / 3u);
         if (mode != 2) goto L8dc;
         goto L998;
     }

@@ -52,6 +52,7 @@ static struct {
     uint64_t us_timestamp;
     uint64_t next_sync;
     uint64_t client_poll_until;
+    uint64_t client_reply_irq_at;
     uint64_t last_mp_success;
     uint64_t us_fraction;
     uint32_t mp_command_airtime;
@@ -61,6 +62,8 @@ static struct {
     uint16_t random;
     uint16_t mp_unavailable;
     uint8_t association_aid;
+    uint8_t aid_configured;
+    uint8_t client_used_slot;
     uint8_t block_beacon_irq14;
     uint8_t is_mp_client;
     uint8_t mp_frame_paced;
@@ -69,18 +72,29 @@ static struct {
 static struct {
     uint8_t data[8192];
     uint64_t timestamp;
+    uint64_t reply_wait_until;
     nds_wireless_rx_kind_t kind;
     int bytes;
 } wifi_mp_host_packet;
+
+int wifi_hle_mp_busy(void)
+{
+    return wifi_mp_host_packet.bytes > 0;
+}
 
 static void wifi_leave_mp_client(void)
 {
     wifi_hle_ext.is_mp_client = 0;
     wifi_hle_ext.association_aid = 0;
+    wifi_hle_ext.aid_configured = 0;
+    wifi_hle_ext.client_used_slot = 0;
     wifi_hle_ext.next_sync = 0;
     wifi_hle_ext.client_poll_until = 0;
+    wifi_hle_ext.client_reply_irq_at = 0;
     wifi_hle_ext.client_sync_timeouts = 0;
     wifi_mp_host_packet.bytes = 0;
+    wifi_mp_host_packet.reply_wait_until = 0;
+    wifi_mp_host_packet.reply_wait_until = 0;
 }
 
 static struct {
@@ -103,9 +117,13 @@ static struct {
     uint64_t tx_mp_command;
     uint64_t rx_mp_command;
     uint64_t tx_mp_reply;
+    uint64_t tx_mp_reply_empty;
+    uint64_t tx_mp_reply_unavail;
     uint64_t rx_mp_reply;
     uint64_t mp_client_ack_wait;
     uint64_t mp_client_ack_timeout;
+    uint64_t reply_wait_hit;
+    uint64_t reply_wait_miss;
     uint64_t drop_off;
     uint64_t drop_bad;
     uint64_t drop_channel;
@@ -118,9 +136,12 @@ static struct {
     uint64_t guest_wifi_ram_reads;
     uint64_t guest_if_reads;
     uint64_t guest_rx_cursor_reads;
+    uint64_t guest_cmd_count_writes;
+    uint64_t guest_aid_writes;
     uint64_t last_frame;
     unsigned last_channel;
     unsigned channel_changes;
+    uint16_t last_cmd_len;
 } wifi_diag;
 
 static void wifi_diag_count_management(const uint8_t *frame, int transmit)
@@ -189,7 +210,7 @@ static void wifi_diag_log(bus_t *bus, unsigned channel)
         wifi_rd16(WIFI_REG(bus, 0x03c)));
     platform->log(platform->user, NDS_LOG_INFO, message);
     snprintf(message, sizeof(message),
-        "SeedlessDS: wifi handshake mgmt(tx auth=%llu assoc=%llu/%llu rx auth=%llu assoc=%llu/%llu post_beacon_ext=%llu) mp(cmd=%llu/%llu reply=%llu/%llu ack_wait=%llu timeout=%llu) aid=%u pending=%04x active=%u mp_client=%u",
+        "SeedlessDS: wifi handshake mgmt(tx auth=%llu assoc=%llu/%llu rx auth=%llu assoc=%llu/%llu post_beacon_ext=%llu) mp(cmd=%llu/%llu reply=%llu/%llu empty=%llu unavail=%llu ack_wait=%llu timeout=%llu wait=%llu/%llu cmd_len=%u) aid=%u pending=%04x active=%u mp_client=%u cmd_cnt_wr=%llu aid_wr=%llu",
         (unsigned long long)wifi_diag.tx_auth,
         (unsigned long long)wifi_diag.tx_assoc_req,
         (unsigned long long)wifi_diag.tx_assoc_resp,
@@ -201,11 +222,18 @@ static void wifi_diag_log(bus_t *bus, unsigned channel)
         (unsigned long long)wifi_diag.rx_mp_command,
         (unsigned long long)wifi_diag.tx_mp_reply,
         (unsigned long long)wifi_diag.rx_mp_reply,
+        (unsigned long long)wifi_diag.tx_mp_reply_empty,
+        (unsigned long long)wifi_diag.tx_mp_reply_unavail,
         (unsigned long long)wifi_diag.mp_client_ack_wait,
         (unsigned long long)wifi_diag.mp_client_ack_timeout,
+        (unsigned long long)wifi_diag.reply_wait_hit,
+        (unsigned long long)wifi_diag.reply_wait_miss,
+        wifi_diag.last_cmd_len,
         wifi_rd16(WIFI_REG(bus, 0x028)) & 0x0fu,
         wifi_rd16(WIFI_HLE_STATE(bus) + 28u), WIFI_HLE_STATE(bus)[1],
-        wifi_hle_ext.is_mp_client);
+        wifi_hle_ext.is_mp_client,
+        (unsigned long long)wifi_diag.guest_cmd_count_writes,
+        (unsigned long long)wifi_diag.guest_aid_writes);
     platform->log(platform->user, NDS_LOG_INFO, message);
     wifi_diag.tx = wifi_diag.tx_beacon = wifi_diag.beacon_due = 0;
     wifi_diag.tx_adapter_ok = wifi_diag.tx_adapter_fail = 0;
@@ -215,8 +243,10 @@ static void wifi_diag_log(bus_t *bus, unsigned channel)
     wifi_diag.rx_auth = wifi_diag.rx_assoc_req = wifi_diag.rx_assoc_resp = 0;
     wifi_diag.rx_post_beacon_extend = 0;
     wifi_diag.tx_mp_command = wifi_diag.rx_mp_command = 0;
-    wifi_diag.tx_mp_reply = wifi_diag.rx_mp_reply = 0;
+    wifi_diag.tx_mp_reply = wifi_diag.tx_mp_reply_empty =
+        wifi_diag.tx_mp_reply_unavail = wifi_diag.rx_mp_reply = 0;
     wifi_diag.mp_client_ack_wait = wifi_diag.mp_client_ack_timeout = 0;
+    wifi_diag.reply_wait_hit = wifi_diag.reply_wait_miss = 0;
     wifi_diag.drop_off = wifi_diag.drop_bad = wifi_diag.drop_channel = 0;
     wifi_diag.drop_filter = wifi_diag.drop_ring = 0;
     wifi_diag.guest_rx_fifo_reads = 0;
@@ -226,6 +256,8 @@ static void wifi_diag_log(bus_t *bus, unsigned channel)
     wifi_diag.guest_wifi_ram_reads = 0;
     wifi_diag.guest_if_reads = 0;
     wifi_diag.guest_rx_cursor_reads = 0;
+    wifi_diag.guest_cmd_count_writes = 0;
+    wifi_diag.guest_aid_writes = 0;
 }
 
 static uint16_t wifi_rd16(const uint8_t *p)
@@ -958,8 +990,11 @@ static void wifi_tx_slot(bus_t *bus, unsigned slot, unsigned reg, unsigned kind)
         (uint32_t)offset + 12u + length > 0x2000u)
         return;
 
-    if (kind == NDS_WIRELESS_TX_HOST_COMMAND)
+    if (kind == NDS_WIRELESS_TX_HOST_COMMAND) {
         wifi_hle_ext.mp_timeout_at = 0;
+        wifi_diag.last_cmd_len = length;
+        wifi_update_power_status(bus, 1);
+    }
     if (kind == NDS_WIRELESS_TX_HOST_COMMAND && length >= 28u &&
         (wifi_rd16(WIFI_REG(bus, 0x0ee)) & 1u)) {
         const uint8_t *command = ram + offset;
@@ -1068,12 +1103,11 @@ static void wifi_tx_slot(bus_t *bus, unsigned slot, unsigned reg, unsigned kind)
     }
 
     wifi_wr16(ram + offset, 1);
+    ram[offset + 5u] = 0;
     wifi_wr16(WIFI_REG(bus, 0x0b8),
         (uint16_t)(1u | (slot ? (slot - 1u) << 12 : 0u)));
     wifi_wr16(WIFI_REG(bus, 0x0b6),
         wifi_rd16(WIFI_REG(bus, 0x0b6)) & (uint16_t)~(1u << slot));
-    wifi_wr16(WIFI_REG(bus, 0x0b0),
-        wifi_rd16(WIFI_REG(bus, 0x0b0)) & (uint16_t)~(1u << slot));
     wifi_wr16(WIFI_REG(bus, reg), descriptor & 0x7fffu);
     wifi_set_rf_status(bus, 1u);
     wifi_raise(bus, 1u << 1);
@@ -1207,6 +1241,7 @@ static void wifi_finish_mp_command(bus_t *bus, uint16_t failed_aids)
     if ((descriptor & 0x8000u) && offset <= 0x1fe0u) {
         wifi_wr16(ram + offset, failed_aids ? 5u : 1u);
         wifi_wr16(ram + offset + 2u, failed_aids);
+        ram[offset + 5u] = 0;
         if (!failed_aids && ram[offset + 4u] != 0xffu)
             ram[offset + 4u]++;
     }
@@ -1215,8 +1250,6 @@ static void wifi_finish_mp_command(bus_t *bus, uint16_t failed_aids)
     wifi_wr16(WIFI_REG(bus, 0x0b8), 0x0b01u);
     wifi_wr16(WIFI_REG(bus, 0x0b6),
         wifi_rd16(WIFI_REG(bus, 0x0b6)) & (uint16_t)~(1u << 1));
-    wifi_wr16(WIFI_REG(bus, 0x0b0),
-        wifi_rd16(WIFI_REG(bus, 0x0b0)) & (uint16_t)~(1u << 1));
     wifi_wr16(WIFI_REG(bus, 0x090), descriptor & 0x7fffu);
     wifi_hle_state(bus)[1] = 0;
     wifi_set_rf_status(bus, 1u);
@@ -1226,6 +1259,18 @@ static void wifi_finish_mp_command(bus_t *bus, uint16_t failed_aids)
         wifi_raise(bus, 1u << 1);
     }
     wifi_raise(bus, 1u << 12);
+}
+
+static void wifi_flush_client_reply_irq(bus_t *bus)
+{
+    if (!wifi_hle_ext.client_reply_irq_at)
+        return;
+    wifi_hle_ext.client_reply_irq_at = 0;
+    wifi_raise(bus, 1u << 7);
+    if (wifi_rd16(WIFI_REG(bus, 0x008)) & 0x1000u) {
+        wifi_wr16(WIFI_REG(bus, 0x0b8), 0x0401u);
+        wifi_raise(bus, 1u << 1);
+    }
 }
 
 static int wifi_mp_client_reply(bus_t *bus, const uint8_t *command,
@@ -1254,6 +1299,7 @@ static int wifi_mp_client_reply(bus_t *bus, const uint8_t *command,
         uint16_t associated = wifi_hle_ext.association_aid;
         uint16_t unavailable = (mask & (1u << associated)) ? associated : 0;
         wifi_diag.tx_mp_reply++;
+        wifi_diag.tx_mp_reply_unavail++;
         net->wireless_send(nds_platform_default()->user,
             NDS_WIRELESS_TX_CLIENT_REPLY, NULL, 0, timestamp, unavailable);
         return 0;
@@ -1314,15 +1360,23 @@ static int wifi_mp_client_reply(bus_t *bus, const uint8_t *command,
     }
     reply[9] = command[9];
     wifi_diag.tx_mp_reply++;
+    if (!use_slot)
+        wifi_diag.tx_mp_reply_empty++;
     net->wireless_send(nds_platform_default()->user,
         NDS_WIRELESS_TX_CLIENT_REPLY, reply, bytes, timestamp, aid);
-    wifi_raise(bus, 1u << 7);
     if (use_slot) {
-        if (wifi_rd16(WIFI_REG(bus, 0x008)) & 0x1000u) {
-            wifi_wr16(WIFI_REG(bus, 0x0b8), 0x0401u);
-            wifi_raise(bus, 1u << 1);
+        wifi_hle_ext.client_used_slot = 1u;
+        if (wifi_hle_ext.is_mp_client) {
+            wifi_hle_ext.client_reply_irq_at = wifi_hle_ext.us_timestamp + 64u;
+        } else {
+            wifi_raise(bus, 1u << 7);
+            if (wifi_rd16(WIFI_REG(bus, 0x008)) & 0x1000u) {
+                wifi_wr16(WIFI_REG(bus, 0x0b8), 0x0401u);
+                wifi_raise(bus, 1u << 1);
+            }
         }
     } else {
+        wifi_raise(bus, 1u << 7);
         wifi_wr16(WIFI_REG(bus, 0x210),
             (uint16_t)((wifi_rd16(WIFI_REG(bus, 0x210)) + 1u) & 0x0fffu));
     }
@@ -1531,6 +1585,7 @@ static void wifi_receive_one(bus_t *bus, nds_wireless_rx_kind_t kind)
                     wifi_hle_ext.association_aid = (uint8_t)aid;
                     wifi_hle_ext.client_sync_timeouts = 0;
                     wifi_mp_host_packet.bytes = 0;
+    wifi_mp_host_packet.reply_wait_until = 0;
                     wifi_hle_ext.us_timestamp = timestamp;
                     wifi_hle_ext.next_sync = timestamp + frame_dur;
                     wifi_hle_ext.client_poll_until = 0;
@@ -1593,9 +1648,12 @@ static void wifi_receive_host_lockstep(bus_t *bus)
         return;
 
     /* During association the guest has no active reply slot yet. Follow
-     * the host clock until the guest programs the negotiated AID. */
-    int associated = wifi_hle_ext.association_aid &&
-        (wifi_rd16(WIFI_REG(bus, 0x028)) & 15u) == wifi_hle_ext.association_aid;
+     * the host clock until the guest first programs the negotiated AID,
+     * then keep lockstep time-sync even if the guest toggles W_AID_LOW. */
+    if (wifi_hle_ext.association_aid &&
+        (wifi_rd16(WIFI_REG(bus, 0x028)) & 15u) == wifi_hle_ext.association_aid)
+        wifi_hle_ext.aid_configured = 1u;
+    int associated = wifi_hle_ext.aid_configured != 0u;
     if (!wifi_mp_host_packet.bytes) {
         int wait = !associated || wifi_hle_ext.us_timestamp >= wifi_hle_ext.client_poll_until ||
             !net->wireless_adaptive_pacing ||
@@ -1612,6 +1670,7 @@ static void wifi_receive_host_lockstep(bus_t *bus)
             return;
         }
         wifi_mp_host_packet.bytes = bytes;
+        wifi_mp_host_packet.reply_wait_until = 0;
     }
     timestamp = wifi_mp_host_packet.timestamp;
     if (associated && timestamp > wifi_hle_ext.us_timestamp) {
@@ -1620,11 +1679,32 @@ static void wifi_receive_host_lockstep(bus_t *bus)
         wifi_hle_ext.next_sync = timestamp;
         return;
     }
+    if (associated && wifi_hle_ext.client_used_slot &&
+        wifi_mp_host_packet.kind == NDS_WIRELESS_RX_HOST_COMMAND) {
+        uint16_t cur_aid = wifi_rd16(WIFI_REG(bus, 0x028)) & 15u;
+        int slot_armed = (wifi_rd16(WIFI_REG(bus, 0x094)) & 0x8000u) != 0;
+        int aid_ready = cur_aid == wifi_hle_ext.association_aid;
+        if (!slot_armed || !aid_ready) {
+            if (!wifi_mp_host_packet.reply_wait_until)
+                wifi_mp_host_packet.reply_wait_until =
+                    wifi_hle_ext.us_timestamp + 4000u;
+            if (wifi_hle_ext.us_timestamp < wifi_mp_host_packet.reply_wait_until) {
+                wifi_hle_ext.next_sync = wifi_hle_ext.us_timestamp + 64u;
+                return;
+            }
+            wifi_diag.reply_wait_miss++;
+        } else if (wifi_mp_host_packet.reply_wait_until) {
+            wifi_diag.reply_wait_hit++;
+        }
+    }
     wifi_hle_ext.client_poll_until = 0;
     kind = wifi_mp_host_packet.kind;
     bytes = wifi_mp_host_packet.bytes;
     wifi_mp_host_packet.bytes = 0;
+    wifi_mp_host_packet.reply_wait_until = 0;
+    wifi_mp_host_packet.reply_wait_until = 0;
 
+    wifi_flush_client_reply_irq(bus);
     flags = wifi_client_deliver_rx(bus, packet, bytes, kind);
     if (bytes >= 12 + 24) {
         uint16_t fc = wifi_rd16(packet + 12u);
@@ -1710,6 +1790,8 @@ void wifi_hle_tick(bus_t *bus)
     uint64_t elapsed_us;
     /* Back-to-back multiplayer slots are shorter than a millisecond. */
     if (cycles >= previous && cycles - previous < WIFI_TICK_MIN_CYCLES &&
+        !(wifi_rd16(WIFI_REG(bus, 0x030)) & 0x8000u) &&
+        !(wifi_rd16(WIFI_REG(bus, 0x0e8)) & 1u) &&
         !wifi_hle_ext.is_mp_client && !wifi_hle_state(bus)[1])
         return;
     elapsed_cycles = cycles >= previous ? cycles - previous : 0;
@@ -1718,6 +1800,9 @@ void wifi_hle_tick(bus_t *bus)
     elapsed_us = scaled / WIFI_SCHED_CYCLES_PER_SEC;
     wifi_hle_ext.us_fraction = scaled % WIFI_SCHED_CYCLES_PER_SEC;
     wifi_hle_ext.us_timestamp += elapsed_us;
+    if (wifi_hle_ext.client_reply_irq_at &&
+        wifi_hle_ext.us_timestamp >= wifi_hle_ext.client_reply_irq_at)
+        wifi_flush_client_reply_irq(bus);
     if (cycles >= previous) {
         wifi_rx_progress(bus, elapsed_cycles);
         wifi_power_tick(bus, elapsed_cycles);
@@ -1759,6 +1844,7 @@ void wifi_hle_reset(bus_t *bus)
     memset(&wifi_rx_transfer, 0, sizeof(wifi_rx_transfer));
     memset(&wifi_hle_ext, 0, sizeof(wifi_hle_ext));
     wifi_mp_host_packet.bytes = 0;
+    wifi_mp_host_packet.reply_wait_until = 0;
     wifi_hle_ext.random = 1u;
     memset(WIFI_HLE_TIMER_STATE(bus), 0, 32u);
     (bus->wifi_regs + 0x400u)[0x00] = 0x6d;
@@ -1872,6 +1958,10 @@ void wifi_mmio_write16(bus_t *bus, uint32_t off, uint16_t value)
             return;
         }
         case 0x028:
+            wifi_diag.guest_aid_writes++;
+            if (wifi_hle_ext.is_mp_client && wifi_hle_ext.association_aid &&
+                (mid & 0x000fu) == wifi_hle_ext.association_aid)
+                wifi_hle_ext.aid_configured = 1u;
             wifi_wr16(WIFI_REG(bus, 0x028), mid & 0x000fu);
             return;
         case 0x02a:
@@ -1912,6 +2002,7 @@ void wifi_mmio_write16(bus_t *bus, uint32_t off, uint16_t value)
             return;
         }
         case 0x118:
+            wifi_diag.guest_cmd_count_writes++;
             wifi_hle_ext.cmd_counter = (uint32_t)mid * 10u;
             wifi_wr16(WIFI_REG(bus, 0x118), mid);
             return;
@@ -1923,7 +2014,7 @@ void wifi_mmio_write16(bus_t *bus, uint32_t off, uint16_t value)
                 wifi_diag.guest_rx_addr_writes++;
             wifi_wr16(WIFI_REG(bus, off), mid & 0x1ffeu);
             return;
-        case 0x05c: case 0x064: case 0x06c:
+        case 0x056: case 0x05a: case 0x05c: case 0x064: case 0x06c:
         case 0x076:
             wifi_wr16(WIFI_REG(bus, off), mid & 0x0fffu);
             return;
@@ -1985,7 +2076,11 @@ void wifi_mmio_write16(bus_t *bus, uint32_t off, uint16_t value)
             wifi_wr16(WIFI_REG(bus, 0x0b0), wifi_rd16(WIFI_REG(bus, 0x0b0)) | mid);
             wifi_fire_tx(bus);
             return;
-        case 0x090: case 0x0a0: case 0x0a4: case 0x0a8:
+        case 0x090:
+            if (!wifi_hle_ext.cmd_counter)
+                mid = (mid & 0x7fffu) | (wifi_rd16(WIFI_REG(bus, 0x090)) & 0x8000u);
+            /* fall through */
+        case 0x0a0: case 0x0a4: case 0x0a8:
             wifi_wr16(WIFI_REG(bus, off), mid);
             wifi_fire_tx(bus);
             return;
