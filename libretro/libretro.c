@@ -238,6 +238,12 @@ void seedlessds_pace_timing(uint32_t *flip, uint32_t *video, uint32_t *audio)
     if (audio) *audio = g_pace_profile_enabled ? g_pace_audio_us : 0;
 }
 
+__attribute__((visibility("default")))
+int seedlessds_wireless_active(void)
+{
+    return seedless_network_wireless_active();
+}
+
 static void log_fallback(enum retro_log_level level, const char *fmt, ...)
 {
     va_list ap;
@@ -360,17 +366,25 @@ static int opt_enabled(const char *key, int default_on)
 static void apply_network_options(void)
 {
     const char *sync = opt_value("seedlessds_local_wireless_sync", "adaptive");
+    const char *transport =
+        opt_value("seedlessds_local_wireless_transport", "auto");
     seedless_wireless_sync_mode_t mode = SEEDLESS_WIRELESS_SYNC_ADAPTIVE;
+    seedless_wireless_transport_t link = SEEDLESS_WIRELESS_TRANSPORT_AUTO;
 
     if (strcmp(sync, "lockstep") == 0)
         mode = SEEDLESS_WIRELESS_SYNC_LOCKSTEP;
     else if (strcmp(sync, "realtime") == 0)
         mode = SEEDLESS_WIRELESS_SYNC_REALTIME;
 
+    if (strcmp(transport, "direct") == 0)
+        link = SEEDLESS_WIRELESS_TRANSPORT_DIRECT;
+    else if (strcmp(transport, "netplay") == 0)
+        link = SEEDLESS_WIRELESS_TRANSPORT_NETPLAY;
+    else if (strcmp(transport, "melonds-lan") == 0)
+        link = SEEDLESS_WIRELESS_TRANSPORT_MELONDS_LAN;
+
     seedless_network_set_enabled(opt_enabled("seedlessds_local_wireless", 1));
-    seedless_network_set_transport(
-        strcmp(opt_value("seedlessds_local_wireless_transport", "libretro"),
-               "melonds-lan") == 0);
+    seedless_network_set_transport(link);
     seedless_network_set_sync_mode(mode);
     seedless_network_set_internet_enabled(opt_enabled("seedlessds_internet", 0));
 }
@@ -1444,8 +1458,10 @@ bool retro_load_game(const struct retro_game_info *info)
     apply_core_options(0);
     apply_network_options();
     seedless_network_platform_init(&g_network_platform, environ_cb);
+    wifi_hle_set_experiments(seedless_network_load_experiments(g_system_dir));
 
     snprintf(g_rom_path, sizeof g_rom_path, "%s", info->path);
+    seedless_network_set_content(info->path);
 
     /* The page layout and the 3D raster size are fixed when the emulator is
      * created, so the requested resolution has to be in place first. */

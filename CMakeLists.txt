@@ -99,6 +99,7 @@ option(SEEDLESS_COMPUTE_PROFILE "Measure GLES upload, dispatch, readback, and co
 set(SEEDLESS_LIBRETRO_SOURCES
     libretro/libretro.c
     libretro/network.c
+    libretro/direct_lan.c
     libretro/melonds_lan.c
     libretro/opensl_stub.c
     libretro/gl_stubs.c

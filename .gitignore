@@ -19,5 +19,6 @@ compile_commands.json
 core/third_party/downloads/
 
 /RENDERER-HANDOFF.md
+/logs/
 
 /libretro/nat-rs/target/

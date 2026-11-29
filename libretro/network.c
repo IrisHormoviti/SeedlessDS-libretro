@@ -12,6 +12,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "melonds_lan.h"
+#include "direct_lan.h"
 
 extern void *seedless_nat_new(void);
 extern void seedless_nat_free(void *ctx);
@@ -48,6 +49,7 @@ typedef struct wifi_wire_header {
 } __attribute__((packed)) wifi_wire_header_t;
 
 static pthread_mutex_t queue_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t transport_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t rx_cond;
 static pthread_once_t rx_cond_once = PTHREAD_ONCE_INIT;
 static clockid_t rx_cond_clock = CLOCK_REALTIME;
@@ -58,6 +60,10 @@ static unsigned tx_read, tx_write, tx_count;
 static int wifi_enabled;
 static _Atomic int internet_enabled;
 static _Atomic int melonds_transport;
+static _Atomic seedless_wireless_transport_t transport_mode =
+    SEEDLESS_WIRELESS_TRANSPORT_AUTO;
+static _Atomic int direct_active_flag;
+static int direct_wanted;
 static _Atomic seedless_wireless_sync_mode_t sync_mode =
     SEEDLESS_WIRELESS_SYNC_ADAPTIVE;
 static _Atomic int melonds_begin_requested;
@@ -65,6 +71,7 @@ static _Atomic int mp_wait_active;
 static _Atomic int tx_pending_count;
 static _Atomic int session_active_flag;
 static _Atomic uint64_t mp_rtt_ewma_us = 50000u;
+static _Atomic unsigned wifi_exp_mask = 0u;
 static unsigned mp_reply_wait_ms(void);
 static retro_log_printf_t melonds_log_cb;
 static int session_started;
@@ -106,6 +113,7 @@ static struct {
     uint64_t client_ack_wait_total_us;
     uint64_t client_ack_wait_max_us;
     uint64_t client_ack_wait_timeouts;
+    uint64_t spec_hits;
 } network_diag;
 static struct timespec network_diag_last_ts;
 
@@ -161,10 +169,12 @@ static void receive_melonds_packet(uint8_t kind, uint16_t aid,
 {
     wifi_packet_t *packet;
     if ((!data && length) || length > WIFI_PACKET_CAPACITY ||
-        kind > NDS_WIRELESS_TX_CLIENT_REPLY)
+        kind > NDS_WIRELESS_TX_ACK)
         return;
     pthread_mutex_lock(&queue_mutex);
+    network_diag.rx_callbacks++;
     if (rx_count == WIFI_PACKET_QUEUE) {
+        network_diag.rx_dropped++;
         pthread_mutex_unlock(&queue_mutex);
         return;
     }
@@ -177,6 +187,8 @@ static void receive_melonds_packet(uint8_t kind, uint16_t aid,
         memcpy(packet->data, data, length);
     rx_write = (rx_write + 1u) % WIFI_PACKET_QUEUE;
     rx_count++;
+    network_diag.rx_queued++;
+    pthread_cond_broadcast(&rx_cond);
     pthread_mutex_unlock(&queue_mutex);
 }
 
@@ -267,6 +279,101 @@ static void clear_queues_locked(void)
     atomic_store(&tx_pending_count, 0);
 }
 
+static int using_melonds(void)
+{
+    return atomic_load(&melonds_transport) != 0;
+}
+
+static int use_netpacket(void)
+{
+    seedless_wireless_transport_t mode = atomic_load(&transport_mode);
+    if (mode == SEEDLESS_WIRELESS_TRANSPORT_DIRECT ||
+        mode == SEEDLESS_WIRELESS_TRANSPORT_MELONDS_LAN)
+        return 0;
+    if (mode == SEEDLESS_WIRELESS_TRANSPORT_NETPLAY)
+        return 1;
+    return atomic_load(&session_active_flag) != 0;
+}
+
+static int use_direct(void)
+{
+    seedless_wireless_transport_t mode = atomic_load(&transport_mode);
+    if (mode == SEEDLESS_WIRELESS_TRANSPORT_NETPLAY ||
+        mode == SEEDLESS_WIRELESS_TRANSPORT_MELONDS_LAN)
+        return 0;
+    if (mode == SEEDLESS_WIRELESS_TRANSPORT_DIRECT)
+        return 1;
+    return atomic_load(&session_active_flag) == 0;
+}
+
+static int transport_ready(void)
+{
+    if (using_melonds())
+        return seedless_melonds_lan_ready();
+    if (use_netpacket())
+        return atomic_load(&session_active_flag) != 0;
+    return atomic_load(&direct_active_flag) != 0;
+}
+
+static int network_active(void)
+{
+    return !using_melonds() && transport_ready();
+}
+
+static void direct_start(void)
+{
+    int started = 0;
+
+    pthread_mutex_lock(&transport_mutex);
+    if (!atomic_load(&direct_active_flag) && seedless_direct_lan_start()) {
+        atomic_store(&direct_active_flag, 1);
+        started = 1;
+    }
+    pthread_mutex_unlock(&transport_mutex);
+    if (started) {
+        pthread_mutex_lock(&queue_mutex);
+        session_generation++;
+        pthread_cond_broadcast(&rx_cond);
+        pthread_mutex_unlock(&queue_mutex);
+    }
+}
+
+static void direct_stop(void)
+{
+    int was;
+
+    pthread_mutex_lock(&transport_mutex);
+    was = atomic_exchange(&direct_active_flag, 0);
+    seedless_direct_lan_stop();
+    pthread_mutex_unlock(&transport_mutex);
+    if (was) {
+        pthread_mutex_lock(&queue_mutex);
+        session_generation++;
+        pthread_cond_broadcast(&rx_cond);
+        pthread_mutex_unlock(&queue_mutex);
+    }
+}
+
+static void maybe_start_direct(void)
+{
+    seedless_wireless_transport_t mode = atomic_load(&transport_mode);
+    int wanted;
+    int netplay;
+
+    if (mode == SEEDLESS_WIRELESS_TRANSPORT_NETPLAY ||
+        mode == SEEDLESS_WIRELESS_TRANSPORT_MELONDS_LAN)
+        return;
+    pthread_mutex_lock(&queue_mutex);
+    wanted = direct_wanted && wifi_enabled;
+    netplay = session_active_flag != 0;
+    pthread_mutex_unlock(&queue_mutex);
+    if (!wanted)
+        return;
+    if (mode == SEEDLESS_WIRELESS_TRANSPORT_AUTO && netplay)
+        return;
+    direct_start();
+}
+
 static void start_session(uint16_t client_id, retro_netpacket_send_t send,
                           retro_netpacket_poll_receive_t poll_receive)
 {
@@ -280,6 +387,8 @@ static void start_session(uint16_t client_id, retro_netpacket_send_t send,
     atomic_store(&session_active_flag, send != NULL);
     pthread_cond_broadcast(&rx_cond);
     pthread_mutex_unlock(&queue_mutex);
+    if (atomic_load(&transport_mode) == SEEDLESS_WIRELESS_TRANSPORT_AUTO)
+        direct_stop();
 }
 
 static void stop_session(void)
@@ -294,6 +403,8 @@ static void stop_session(void)
     atomic_store(&session_active_flag, 0);
     pthread_cond_broadcast(&rx_cond);
     pthread_mutex_unlock(&queue_mutex);
+    if (atomic_load(&transport_mode) == SEEDLESS_WIRELESS_TRANSPORT_AUTO)
+        maybe_start_direct();
 }
 
 static bool accept_client(uint16_t client_id)
@@ -324,7 +435,7 @@ void seedless_network_pump(void)
     retro_netpacket_poll_receive_t poll_receive;
     int active;
 
-    if (atomic_load(&melonds_transport)) {
+    if (using_melonds()) {
         int enabled;
         pthread_mutex_lock(&queue_mutex);
         enabled = wifi_enabled;
@@ -334,20 +445,22 @@ void seedless_network_pump(void)
     } else {
         atomic_store(&melonds_begin_requested, 0);
         seedless_melonds_lan_pump(0, 0);
-        pthread_mutex_lock(&queue_mutex);
-        poll_receive = netpacket_poll_receive;
-        pthread_mutex_unlock(&queue_mutex);
-        if (poll_receive)
-            poll_receive();
+        if (use_direct())
+            seedless_direct_lan_pump();
+        if (use_netpacket()) {
+            pthread_mutex_lock(&queue_mutex);
+            poll_receive = netpacket_poll_receive;
+            pthread_mutex_unlock(&queue_mutex);
+            if (poll_receive)
+                poll_receive();
+        }
     }
 
     int sent_any = 0;
 
     for (;;) {
         pthread_mutex_lock(&queue_mutex);
-        active = atomic_load(&melonds_transport) ?
-            (wifi_enabled && seedless_melonds_lan_ready()) :
-            (session_started && netpacket_send != NULL);
+        active = transport_ready();
         send = netpacket_send;
         if (!active || tx_count == 0) {
             pthread_mutex_unlock(&queue_mutex);
@@ -363,11 +476,11 @@ void seedless_network_pump(void)
         clock_gettime(CLOCK_MONOTONIC, &send_now);
         uint64_t qwait = elapsed_us(&packet.queued_at, &send_now);
 
-        if (atomic_load(&melonds_transport)) {
+        if (using_melonds()) {
             (void)seedless_melonds_lan_send(packet.kind, packet.aid,
                                             packet.timestamp, packet.data,
                                             packet.length);
-        } else {
+        } else if (use_netpacket()) {
             uint8_t wire[sizeof(wifi_wire_header_t) + WIFI_PACKET_CAPACITY];
             wifi_wire_header_t h;
             h.magic = WIFI_WIRE_MAGIC;
@@ -381,6 +494,10 @@ void seedless_network_pump(void)
             send(RETRO_NETPACKET_RELIABLE | RETRO_NETPACKET_FLUSH_HINT,
                  wire, sizeof(h) + packet.length, RETRO_NETPACKET_BROADCAST);
             sent_any = 1;
+        } else {
+            (void)seedless_direct_lan_send(packet.kind, packet.aid,
+                                           packet.timestamp, packet.data,
+                                           packet.length);
         }
         pthread_mutex_lock(&queue_mutex);
         network_diag.tx_sent++;
@@ -390,7 +507,7 @@ void seedless_network_pump(void)
         pthread_mutex_unlock(&queue_mutex);
     }
 
-    if (sent_any && !atomic_load(&melonds_transport)) {
+    if (sent_any && use_netpacket()) {
         pthread_mutex_lock(&queue_mutex);
         poll_receive = netpacket_poll_receive;
         pthread_mutex_unlock(&queue_mutex);
@@ -416,6 +533,7 @@ void seedless_network_pump(void)
             uint64_t client_cmd_wait_max_us;
             uint64_t client_ack_wait_count, client_ack_wait_total_us;
             uint64_t client_ack_wait_max_us, client_ack_wait_timeouts;
+            uint64_t spec_hits;
         } stats;
         int session;
         int enabled;
@@ -448,15 +566,20 @@ void seedless_network_pump(void)
         stats.client_ack_wait_total_us = network_diag.client_ack_wait_total_us;
         stats.client_ack_wait_max_us = network_diag.client_ack_wait_max_us;
         stats.client_ack_wait_timeouts = network_diag.client_ack_wait_timeouts;
+        stats.spec_hits = network_diag.spec_hits;
         memset(&network_diag, 0, sizeof(network_diag));
-        session = session_started;
+        session = network_active();
         enabled = wifi_enabled;
         client_id = local_client_id;
         pthread_mutex_unlock(&queue_mutex);
+        uint64_t raw_bytes = 0, wire_bytes = 0;
+        seedless_direct_lan_get_stats(&raw_bytes, &wire_bytes);
         snprintf(message, sizeof(message),
-            "SeedlessDS: netpacket stats session=%d client=%u wifi=%d transport=%s tx(q=%llu sent=%llu gated=%llu) tx_q(avg=%lluus max=%lluus) rx(cb=%llu queued=%llu delivered=%llu dropped=%llu malformed=%llu) host(n=%llu avg=%lluus max=%lluus to=%llu) cli_cmd(n=%llu avg=%lluus max=%lluus) cli_ack(n=%llu avg=%lluus max=%lluus to=%llu) mp_ack(n=%llu total=%lluus max=%lluus to=%llu) rtt_ewma=%lluus wait_cap=%ums",
+            "SeedlessDS: netpacket stats session=%d client=%u wifi=%d transport=%s exp=0x%x tx(q=%llu sent=%llu gated=%llu) tx_q(avg=%lluus max=%lluus) rx(cb=%llu queued=%llu delivered=%llu dropped=%llu malformed=%llu) mp_reply(n=%llu avg=%lluus max=%lluus to=%llu spec=%llu) cli_cmd(n=%llu avg=%lluus max=%lluus) cli_ack(n=%llu avg=%lluus max=%lluus to=%llu) mp_ack(n=%llu total=%lluus max=%lluus to=%llu) wire=%llu/%llu rtt_ewma=%lluus wait_cap=%ums",
             session, client_id, enabled,
-            atomic_load(&melonds_transport) ? "melonds-lan" : "libretro",
+            using_melonds() ? "melonds-lan" :
+                (use_netpacket() ? "libretro" : "direct"),
+            seedless_network_get_experiments(),
             (unsigned long long)stats.tx_enqueued,
             (unsigned long long)stats.tx_sent,
             (unsigned long long)stats.tx_gated,
@@ -473,6 +596,7 @@ void seedless_network_pump(void)
                 stats.reply_wait_total_us / stats.reply_wait_count : 0),
             (unsigned long long)stats.reply_wait_max_us,
             (unsigned long long)stats.reply_wait_timeouts,
+            (unsigned long long)stats.spec_hits,
             (unsigned long long)stats.client_cmd_wait_count,
             (unsigned long long)(stats.client_cmd_wait_count ?
                 stats.client_cmd_wait_total_us / stats.client_cmd_wait_count : 0),
@@ -486,6 +610,8 @@ void seedless_network_pump(void)
             (unsigned long long)stats.ack_wait_total_us,
             (unsigned long long)stats.ack_wait_max_us,
             (unsigned long long)stats.ack_wait_timeouts,
+            (unsigned long long)wire_bytes,
+            (unsigned long long)raw_bytes,
             (unsigned long long)atomic_load(&mp_rtt_ewma_us),
             mp_reply_wait_ms());
         melonds_log(NDS_LOG_INFO, message);
@@ -497,6 +623,7 @@ void seedless_network_set_enabled(int enabled)
     pthread_mutex_lock(&queue_mutex);
     wifi_enabled = enabled;
     if (!enabled) {
+        direct_wanted = 0;
         clear_queues_locked();
         atomic_store(&melonds_begin_requested, 0);
         session_generation++;
@@ -505,17 +632,90 @@ void seedless_network_set_enabled(int enabled)
     pthread_mutex_unlock(&queue_mutex);
 }
 
-void seedless_network_set_transport(int use_melonds_lan)
+void seedless_network_set_transport(seedless_wireless_transport_t transport)
 {
-    int next = use_melonds_lan != 0;
-    if (atomic_exchange(&melonds_transport, next) != next) {
-        pthread_mutex_lock(&queue_mutex);
-        clear_queues_locked();
-        session_generation++;
-        pthread_cond_broadcast(&rx_cond);
-        pthread_mutex_unlock(&queue_mutex);
-        atomic_store(&melonds_begin_requested, 0);
+    seedless_wireless_transport_t previous =
+        atomic_exchange(&transport_mode, transport);
+    atomic_store(&melonds_transport,
+                 transport == SEEDLESS_WIRELESS_TRANSPORT_MELONDS_LAN);
+    if (previous == transport)
+        return;
+    pthread_mutex_lock(&queue_mutex);
+    clear_queues_locked();
+    session_generation++;
+    pthread_cond_broadcast(&rx_cond);
+    pthread_mutex_unlock(&queue_mutex);
+    atomic_store(&melonds_begin_requested, 0);
+    direct_stop();
+    maybe_start_direct();
+}
+
+void seedless_network_set_content(const char *path)
+{
+    uint64_t hash = 0;
+    FILE *file = path ? fopen(path, "rb") : NULL;
+
+    if (file) {
+        uint8_t buffer[512];
+        size_t got = fread(buffer, 1, sizeof(buffer), file);
+        hash = UINT64_C(1469598103934665603);
+        for (size_t i = 0; i < got; i++) {
+            hash ^= buffer[i];
+            hash *= UINT64_C(1099511628211);
+        }
+        if (fseek(file, 0, SEEK_END) == 0) {
+            long size = ftell(file);
+            if (size > 0) {
+                uint64_t value = (uint64_t)size;
+                for (unsigned i = 0; i < 8; i++) {
+                    hash ^= (value >> (i * 8)) & 0xffu;
+                    hash *= UINT64_C(1099511628211);
+                }
+            }
+        }
+        fclose(file);
     }
+    seedless_direct_lan_set_fingerprint(hash);
+}
+
+void seedless_network_set_experiments(unsigned mask)
+{
+	atomic_store(&wifi_exp_mask, mask);
+}
+
+unsigned seedless_network_get_experiments(void)
+{
+    return atomic_load(&wifi_exp_mask);
+}
+
+unsigned seedless_network_load_experiments(const char *system_dir)
+{
+    unsigned mask = 0u;
+    const char *env = getenv("SEEDLESS_WIFI_EXPERIMENTS");
+
+    if (env && *env) {
+        char *end = NULL;
+        unsigned long parsed = strtoul(env, &end, 0);
+        if (end && *end == '\0')
+            mask = (unsigned)parsed;
+    } else if (system_dir && *system_dir) {
+        char path[4096];
+        FILE *f;
+        snprintf(path, sizeof(path), "%s/seedless_wifi_exp.txt", system_dir);
+        f = fopen(path, "r");
+        if (f) {
+            char buf[64];
+            if (fgets(buf, sizeof(buf), f)) {
+                char *end = NULL;
+                unsigned long parsed = strtoul(buf, &end, 0);
+                if (end != buf)
+                    mask = (unsigned)parsed;
+            }
+            fclose(f);
+        }
+    }
+    seedless_network_set_experiments(mask);
+    return mask;
 }
 
 void seedless_network_set_sync_mode(seedless_wireless_sync_mode_t mode)
@@ -535,7 +735,16 @@ int seedless_network_has_pending_tx(void)
 
 int seedless_network_session_active(void)
 {
-    return atomic_load(&session_active_flag) != 0;
+    return network_active();
+}
+
+int seedless_network_wireless_active(void)
+{
+    int enabled;
+    pthread_mutex_lock(&queue_mutex);
+    enabled = wifi_enabled;
+    pthread_mutex_unlock(&queue_mutex);
+    return transport_ready() && enabled;
 }
 
 static unsigned mp_reply_wait_ms(void)
@@ -558,6 +767,7 @@ void seedless_network_set_internet_enabled(int enabled)
 
 void seedless_network_shutdown(void)
 {
+    seedless_direct_lan_shutdown();
     seedless_melonds_lan_shutdown();
     if (nat_context) {
         seedless_nat_free(nat_context);
@@ -567,15 +777,20 @@ void seedless_network_shutdown(void)
 
 static int wireless_start(void *user)
 {
-    int active;
+    int enabled;
     (void)user;
     pthread_mutex_lock(&queue_mutex);
-    active = wifi_enabled && (atomic_load(&melonds_transport) ?
-        seedless_melonds_lan_ready() : session_started);
+    enabled = wifi_enabled;
+    direct_wanted = 1;
     pthread_mutex_unlock(&queue_mutex);
-    if (active && atomic_load(&melonds_transport))
+    if (!enabled)
+        return 0;
+    if (using_melonds()) {
         atomic_store(&melonds_begin_requested, 1);
-    return active;
+        return seedless_melonds_lan_ready();
+    }
+    maybe_start_direct();
+    return network_active();
 }
 
 static int wireless_get_local_mac(void *user, uint8_t mac[6])
@@ -592,6 +807,9 @@ static int wireless_get_local_mac(void *user, uint8_t mac[6])
 static void wireless_stop(void *user)
 {
     (void)user;
+    pthread_mutex_lock(&queue_mutex);
+    direct_wanted = 0;
+    pthread_mutex_unlock(&queue_mutex);
     atomic_store(&melonds_begin_requested, 0);
 }
 
@@ -600,14 +818,26 @@ static int wireless_send(void *user, nds_wireless_tx_kind_t kind,
                          uint64_t timestamp, uint16_t aid)
 {
     wifi_packet_t *packet;
+    int direct_ready;
     (void)user;
     if ((!data && length) || length > WIFI_PACKET_CAPACITY)
         return -1;
     pthread_mutex_lock(&queue_mutex);
-    if (!wifi_enabled ||
-        (atomic_load(&melonds_transport) ? !seedless_melonds_lan_ready() :
-                                            !session_started) ||
-        tx_count == WIFI_PACKET_QUEUE) {
+    if (!wifi_enabled || !transport_ready()) {
+        network_diag.tx_gated++;
+        pthread_mutex_unlock(&queue_mutex);
+        return 0;
+    }
+    direct_ready = !using_melonds() && use_direct();
+    if (direct_ready) {
+        network_diag.tx_enqueued++;
+        network_diag.tx_sent++;
+        pthread_mutex_unlock(&queue_mutex);
+        (void)seedless_direct_lan_send((uint8_t)kind, aid, timestamp,
+                                       data, length);
+        return (int)length;
+    }
+    if (tx_count == WIFI_PACKET_QUEUE) {
         network_diag.tx_gated++;
         pthread_mutex_unlock(&queue_mutex);
         return 0;
@@ -665,7 +895,7 @@ static int wireless_adaptive_pacing(void *user)
 {
     (void)user;
     return atomic_load(&sync_mode) == SEEDLESS_WIRELESS_SYNC_ADAPTIVE &&
-        !atomic_load(&melonds_transport) && seedless_network_session_active();
+        !using_melonds() && network_active();
 }
 
 static uint16_t wireless_collect_replies(void *user, void *data,
@@ -688,8 +918,8 @@ static uint16_t wireless_collect_replies(void *user, void *data,
         return 0;
     pthread_mutex_lock(&queue_mutex);
     generation = session_generation;
-    if (wait && aid_mask && !atomic_load(&melonds_transport) &&
-        session_started && wifi_enabled) {
+    if (wait && aid_mask && !using_melonds() &&
+        network_active() && wifi_enabled) {
         if (!mp_reply_wait.initialized ||
             mp_reply_wait.timestamp != timestamp ||
             mp_reply_wait.generation != generation) {
@@ -742,7 +972,7 @@ static uint16_t wireless_collect_replies(void *user, void *data,
          * emulation thread waits here. MelonDS LAN keeps its own timing path. */
         if (!wait || ((received | refused) & aid_mask) == aid_mask ||
             !mp_reply_wait.initialized || mp_reply_wait.expired ||
-            !session_started || !wifi_enabled ||
+            !network_active() || !wifi_enabled ||
             session_generation != generation)
             break;
         if (!did_wait) {
@@ -754,7 +984,7 @@ static uint16_t wireless_collect_replies(void *user, void *data,
             int wait_result = pthread_cond_timedwait(
                 &rx_cond, &queue_mutex, &mp_reply_wait.deadline);
             atomic_fetch_sub(&mp_wait_active, 1);
-            if (!session_started || !wifi_enabled ||
+            if (!network_active() || !wifi_enabled ||
                 session_generation != generation)
                 break;
             /* Recheck the queue after a timeout. A reply can arrive before
@@ -797,7 +1027,7 @@ static int has_mp_ack_packet_locked(uint64_t timestamp)
         const uint8_t *frame;
         uint16_t control;
         if (packet->kind != NDS_WIRELESS_TX_FRAME ||
-            packet->timestamp != timestamp ||
+            packet->timestamp < timestamp ||
             packet->length < 12u + 32u)
             continue;
         frame = packet->data + 12u;
@@ -819,11 +1049,11 @@ static int wireless_wait_for_mp_ack(void *user, uint64_t timestamp)
     (void)user;
 
     /* The melonDS LAN transport handles radio synchronization itself. */
-    if (atomic_load(&melonds_transport))
+    if (using_melonds())
         return 1;
 
     pthread_mutex_lock(&queue_mutex);
-    if (!session_started || !wifi_enabled) {
+    if (!network_active() || !wifi_enabled) {
         pthread_mutex_unlock(&queue_mutex);
         return 0;
     }
@@ -833,7 +1063,7 @@ static int wireless_wait_for_mp_ack(void *user, uint64_t timestamp)
     deadline.tv_sec += deadline.tv_nsec / 1000000000L;
     deadline.tv_nsec %= 1000000000L;
 
-    while (!has_mp_ack_packet_locked(timestamp) && session_started && wifi_enabled &&
+    while (!has_mp_ack_packet_locked(timestamp) && network_active() && wifi_enabled &&
            session_generation == generation) {
         int wait_result;
         if (!did_wait) {
@@ -879,11 +1109,11 @@ static int wireless_receive_host_packet(void *user, void *data, size_t capacity,
     int timed_out = 0;
     (void)user;
 
-    if (!data || atomic_load(&melonds_transport))
+    if (!data || using_melonds())
         return 0;
 
     pthread_mutex_lock(&queue_mutex);
-    if (!session_started || !wifi_enabled) {
+    if (!network_active() || !wifi_enabled) {
         pthread_mutex_unlock(&queue_mutex);
         return 0;
     }
@@ -962,7 +1192,7 @@ static int wireless_receive_host_packet(void *user, void *data, size_t capacity,
             atomic_fetch_add(&mp_wait_active, 1);
             wait_result = pthread_cond_timedwait(&rx_cond, &queue_mutex, &deadline);
             atomic_fetch_sub(&mp_wait_active, 1);
-            if (!session_started || !wifi_enabled ||
+            if (!network_active() || !wifi_enabled ||
                 session_generation != generation)
                 break;
             if (wait_result == ETIMEDOUT)
@@ -1017,6 +1247,13 @@ void seedless_network_platform_init(nds_platform_t *platform,
         local_wireless_mac[0] =
             (uint8_t)((local_wireless_mac[0] | 0x02u) & 0xfeu);
     }
+    {
+        uint32_t instance = ((uint32_t)local_wireless_mac[0] << 24) |
+                            ((uint32_t)local_wireless_mac[1] << 16) |
+                            ((uint32_t)local_wireless_mac[2] << 8) |
+                            (uint32_t)local_wireless_mac[3];
+        seedless_direct_lan_set_instance(instance ? instance : 1u);
+    }
     pthread_once(&rx_cond_once, initialize_rx_cond);
     if (environment) {
         struct retro_log_callback log_interface;
@@ -1039,6 +1276,7 @@ void seedless_network_platform_init(nds_platform_t *platform,
     platform->network.ethernet_send = ethernet_send;
     platform->network.ethernet_receive = ethernet_receive;
     seedless_melonds_lan_init(receive_melonds_packet, melonds_log);
+    seedless_direct_lan_init(receive_melonds_packet, melonds_log);
     if (environment)
         environment(RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE,
                     (void *)&callbacks);

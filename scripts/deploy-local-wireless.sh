@@ -23,6 +23,8 @@ Environment overrides:
   ANDROID_ROM          device ROM path (default /storage/emulated/0/roms/nds/Mario Hoops 3 on 3 (USA).nds)
   CLAMOS_ROM           ClamOS ROM path (default /home/Mario Hoops 3 on 3 (USA).nds)
   TABLET_HOST          host address for the ClamOS client (default 192.168.31.115)
+  LOCAL_WIRELESS_DIRECT 1 launches both ROMs without starting netplay and
+                       without joining it; the core auto-selects direct LAN
   CLAMOS_PASSWORD      SSH password; if unset, prompt without echo
 
 The script enables RetroArch Network Commands on UDP 55355 in its Android config.
@@ -50,6 +52,7 @@ CLAMOS_SYSTEM_DIR=${CLAMOS_SYSTEM_DIR:-/home/.config/clam-libretro/system}
 ANDROID_ROM=${ANDROID_ROM:-"/storage/emulated/0/roms/nds/Mario Hoops 3 on 3 (USA).nds"}
 CLAMOS_ROM=${CLAMOS_ROM:-"/home/Mario Hoops 3 on 3 (USA).nds"}
 TABLET_HOST=${TABLET_HOST:-192.168.31.115}
+LOCAL_WIRELESS_DIRECT=${LOCAL_WIRELESS_DIRECT:-0}
 REMOTE_CORE=/home/.scratch/seedlessds_libretro.so
 REMOTE_FRONTEND=/home/.scratch/clam-libretro-netplay
 REMOTE_CORE_STAGE=${REMOTE_CORE}.new
@@ -230,26 +233,32 @@ echo "Launching the tablet ROM with the private Android core, then asking RetroA
 "${ADB[@]}" shell am force-stop "$ANDROID_PACKAGE"
 "${ADB[@]}" shell "am start -W -n $COMPONENT -e LIBRETRO $ANDROID_CORE_PRIVATE_Q -e ROM $ANDROID_ROM_Q"
 sleep 8
-# RetroArch's NCI is UDP and can accept a command without returning a reply.
-# Send the documented command and verify the actual TCP listener below.
-if ! timeout 5 "${ADB[@]}" shell "printf NETPLAY_HOST_TOGGLE | toybox nc -u -w 1 -q 1 127.0.0.1 55355"; then
-    echo "Could not send RetroArch's NETPLAY_HOST_TOGGLE command. Check that Network Commands are enabled on UDP 55355." >&2
-    exit 1
-fi
-for _ in {1..20}; do
-    if "${ADB[@]}" shell ss -ltn 2>/dev/null | tr -d '\r' | grep -q ':55435'; then
-        break
+if [[ "$LOCAL_WIRELESS_DIRECT" != 1 ]]; then
+    # RetroArch's NCI is UDP and can accept a command without returning a reply.
+    # Send the documented command and verify the actual TCP listener below.
+    if ! timeout 5 "${ADB[@]}" shell "printf NETPLAY_HOST_TOGGLE | toybox nc -u -w 1 -q 1 127.0.0.1 55355"; then
+        echo "Could not send RetroArch's NETPLAY_HOST_TOGGLE command. Check that Network Commands are enabled on UDP 55355." >&2
+        exit 1
     fi
-    sleep 1
-done
-"${ADB[@]}" shell ss -ltn 2>/dev/null | tr -d '\r' | grep -q ':55435' || {
-    echo "RetroArch did not open TCP netplay port 55435 after the host command. Check the NCI config and ensure the ROM is running." >&2
-    exit 1
-}
+    for _ in {1..20}; do
+        if "${ADB[@]}" shell ss -ltn 2>/dev/null | tr -d '\r' | grep -q ':55435'; then
+            break
+        fi
+        sleep 1
+    done
+    "${ADB[@]}" shell ss -ltn 2>/dev/null | tr -d '\r' | grep -q ':55435' || {
+        echo "RetroArch did not open TCP netplay port 55435 after the host command. Check the NCI config and ensure the ROM is running." >&2
+        exit 1
+    }
+fi
 
 echo "Replacing the ClamOS builds and launching through the system guest wrapper..."
 printf -v REMOTE_ROM_Q '%q' "$CLAMOS_ROM"
 printf -v TABLET_HOST_Q '%q' "$TABLET_HOST"
+NETPLAY_ENV=""
+if [[ "$LOCAL_WIRELESS_DIRECT" != 1 ]]; then
+    NETPLAY_ENV="CLAM_NETPLAY_HOST=$TABLET_HOST_Q"
+fi
 "${SCP[@]}" "$ANDROID_FIRMWARE_LOCAL" "$REMOTE:$REMOTE_FIRMWARE_STAGE"
 CLAMOS_MOUNTED_HASHES=$("${SSH[@]}" "$REMOTE" "
   set -e
@@ -279,7 +288,7 @@ CLAMOS_MOUNTED_HASHES=$("${SSH[@]}" "$REMOTE" "
     XDG_CURRENT_DESKTOP=ClamOS HOME=/home \\
     XDG_DATA_HOME=/home/.local/share XDG_CONFIG_HOME=/home/.config \\
     XDG_DATA_DIRS=/home/.local/share/clam-libretro:/usr/local/share:/usr/share \\
-    CLAM_DRM_DEVICE=/dev/dri/card0 CLAM_NETPLAY_HOST=$TABLET_HOST_Q \\
+    CLAM_DRM_DEVICE=/dev/dri/card0 $NETPLAY_ENV \\
     SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT=0x1209/0x0001 \\
     SDL_GAMECONTROLLERCONFIG_FILE=/etc/clam/gamecontrollerdb.txt \\
     /usr/bin/clam-guest /usr/bin/clam-libretro --core seedlessds $REMOTE_ROM_Q \\
@@ -291,6 +300,9 @@ grep -Fq "$LOCAL_FRONT_HASH" <<<"$CLAMOS_MOUNTED_HASHES" || { echo "ClamOS front
 printf '%s\n' "$CLAMOS_MOUNTED_HASHES"
 
 echo "Waiting for ClamOS to join Android RetroArch's TCP netplay session..."
+if [[ "$LOCAL_WIRELESS_DIRECT" == 1 ]]; then
+    echo "Direct LAN mode: no netplay session. Start a room on one device and join on the other."
+else
 PEER_ROW=
 for _ in {1..30}; do
     PEER_ROW=$("${ADB[@]}" shell ss -tn state established 2>/dev/null | tr -d '\r' |
@@ -305,6 +317,7 @@ else
     printf '%s\n' "$LAUNCH_LOG"
     echo "ClamOS did not establish a TCP netplay session with the tablet. Check the ClamOS log above and verify both devices can reach each other on port 55435." >&2
     exit 1
+fi
 fi
 echo "ClamOS core SHA-256: $LOCAL_CORE_HASH"
 echo "Android core SHA-256: $(sha256sum "$ANDROID_CORE_LOCAL" | awk '{print $1}')"

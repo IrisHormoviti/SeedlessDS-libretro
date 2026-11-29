@@ -42,15 +42,17 @@ Requires CMake ≥ 3.18 and pthread. If the target lacks zlib, zlib 1.3.1 is fet
 ### DS wireless
 
 Enable **Local Wireless Multiplayer** for DS-to-DS wireless and Download Play.
-**Local Wireless Transport** selects either the frontend's `RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE`
-session (`Libretro Netpacket`) or melonDS's native LAN protocol (`Join melonDS
-LAN session`). For melonDS LAN, start a LAN host in melonDS on the PC and run
-the game on both systems on the same local network. Seedless listens for
-melonDS's LAN discovery beacon and joins the first available host automatically;
-ENet traffic uses UDP port 7064. The target must provide `libenet.so.7` at
-runtime (ClamOS includes it).
+**Local Wireless Transport** defaults to `Automatic`. In that mode Seedless
+uses the frontend's netplay session when one is active and otherwise connects
+SeedlessDS peers directly over UDP on the local network. No netplay session,
+host setting or libretro option is needed for local play: both instances start
+when the game raises its wireless hardware, discover each other with a beacon on
+UDP 7065, and exchange frames as a peer mesh. Frames are zero-run compressed on
+TCP when that makes them smaller. Peers running a different ROM are ignored. Use `Direct LAN` to force the direct path, `Libretro Netpacket` to
+force the frontend's `RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE` session, or
+`Join melonDS LAN session` to join a melonDS LAN host on the local network.
 
-With **Libretro Netpacket**, **Adaptive** is the default **Local Wireless Sync
+With netplay, **Adaptive** is the default **Local Wireless Sync
 Mode**. The emulator waits for replies to the current multiplayer command and
 delivers the host's acknowledgement, including its retry mask. After a
 successful acknowledgement, Adaptive lets the client resume listening within
@@ -58,8 +60,7 @@ roughly one DS frame of emulated time. **Strict Lockstep** is available for
 compatibility and uses the full runahead signaled by the host. Both modes bound
 network waits to 120–250 ms based on observed delay. **Realtime** polls for host
 packets without blocking and caps reply and acknowledgement waits at 50 ms.
-The frontend continues servicing packet callbacks during waits. Netpacket and
-Wi-Fi HLE logs report timeouts and receive drops.
+The direct LAN transport keeps the same reply and acknowledgement pacing.
 
 The **Internet Access Point** option exposes the emulated `melonAP` access point
 and a dependency-free Rust user-mode NAT for WFC games. The NAT supports DHCP,

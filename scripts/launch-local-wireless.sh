@@ -7,6 +7,7 @@ DEPLOY_SCRIPT="$ROOT/scripts/deploy-local-wireless.sh"
 ROMS=(
     "Mario Hoops 3 on 3|Mario Hoops 3 on 3 (USA).nds"
     "Mario Kart DS|Mario Kart DS (USA) (En,Fr,De,Es,It).nds"
+    "New Super Mario Bros.|New Super Mario Bros. (USA).nds"
 )
 
 ANDROID_BUILD_DIR=${ANDROID_BUILD_DIR:-"$ROOT/build-android"}
@@ -24,6 +25,7 @@ Launch deployed SeedlessDS builds on ClamOS and Android tablet.
 ROM shortcuts:
   3on3, hoops    Mario Hoops 3 on 3 (USA).nds
   mkds, kart     Mario Kart DS (USA) (En,Fr,De,Es,It).nds
+  nsmb           New Super Mario Bros. (USA).nds
 
 Options:
   --build        Rebuild the Android core before deploying
@@ -48,6 +50,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         mkds|kart|2)
             SELECTED_ROM="Mario Kart DS (USA) (En,Fr,De,Es,It).nds"
+            shift
+            ;;
+        nsmb|3)
+            SELECTED_ROM="New Super Mario Bros. (USA).nds"
             shift
             ;;
         *)

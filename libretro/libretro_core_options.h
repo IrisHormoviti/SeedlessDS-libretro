@@ -60,15 +60,17 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "seedlessds_local_wireless_transport",
       "Local Wireless Transport",
       NULL,
-      "Select the packet session used for DS-DS wireless and Download Play. Libretro Netpacket connects SeedlessDS peers. melonDS LAN discovers and joins the first melonDS LAN host on your local network.",
+      "Automatic uses the frontend's netplay session when one is active and otherwise connects SeedlessDS peers directly over TCP (with UDP discovery) on the local network. Libretro Netpacket requires netplay. Direct LAN needs no session setup.",
       NULL,
       "wireless",
       {
-         { "libretro", "Libretro Netpacket" },
+         { "auto", "Automatic (Default)" },
+         { "netplay", "Libretro Netpacket (Netplay)" },
+         { "direct", "Direct LAN (TCP)" },
          { "melonds-lan", "Join melonDS LAN session" },
          { NULL, NULL },
       },
-      "libretro"
+      "auto"
    },
    {
       "seedlessds_local_wireless_sync",
