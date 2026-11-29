@@ -8,6 +8,7 @@ ROMS=(
     "Mario Hoops 3 on 3|Mario Hoops 3 on 3 (USA).nds"
     "Mario Kart DS|Mario Kart DS (USA) (En,Fr,De,Es,It).nds"
     "New Super Mario Bros.|New Super Mario Bros. (USA).nds"
+    "Meteos|Meteos (USA).nds"
 )
 
 ANDROID_BUILD_DIR=${ANDROID_BUILD_DIR:-"$ROOT/build-android"}
@@ -26,6 +27,7 @@ ROM shortcuts:
   3on3, hoops    Mario Hoops 3 on 3 (USA).nds
   mkds, kart     Mario Kart DS (USA) (En,Fr,De,Es,It).nds
   nsmb           New Super Mario Bros. (USA).nds
+  meteos         Meteos (USA).nds
 
 Options:
   --build        Rebuild the Android core before deploying
@@ -54,6 +56,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         nsmb|3)
             SELECTED_ROM="New Super Mario Bros. (USA).nds"
+            shift
+            ;;
+        meteos|4)
+            SELECTED_ROM="Meteos (USA).nds"
             shift
             ;;
         *)

@@ -38,7 +38,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         *)
             echo "Unknown argument: $1" >&2
-            echo "Usage: $0 [--from <1-4|mode>] [--log-dir <dir>] [--rom <3on3|mkds>]" >&2
+            echo "Usage: $0 [--from <1-4|mode>] [--log-dir <dir>] [--rom <3on3|mkds|nsmb|meteos>]" >&2
             exit 1
             ;;
     esac
@@ -54,8 +54,11 @@ case "$ROM_CHOICE" in
     nsmb)
         SELECTED_ROM="New Super Mario Bros. (USA).nds"
         ;;
+    meteos)
+        SELECTED_ROM="Meteos (USA).nds"
+        ;;
     *)
-        echo "Unknown ROM: $ROM_CHOICE (expected 3on3, mkds, or nsmb)" >&2
+        echo "Unknown ROM: $ROM_CHOICE (expected 3on3, mkds, nsmb, or meteos)" >&2
         exit 1
         ;;
 esac
