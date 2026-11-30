@@ -848,25 +848,11 @@ static void present_video(void)
 
 static void present_audio(void)
 {
-    size_t avail = seedless_audio_frames_available();
-    size_t want = (SEEDLESS_AUDIO_RATE / 60);
-    size_t n;
-    size_t real_n;
-
-    if (want > sizeof g_audio_tmp / (2 * sizeof(int16_t)))
-        want = sizeof g_audio_tmp / (2 * sizeof(int16_t));
-    if (avail > want)
-        avail = want;
-
-    n = seedless_audio_read(g_audio_tmp, avail);
-    real_n = n;
-    if (n < want) {
-        /* Pad to one video-frame of audio so RetroArch stays clocked. */
-        memset(g_audio_tmp + n * 2, 0, (want - n) * 2 * sizeof(int16_t));
-        n = want;
-    }
-    if (real_n > 0)
-        seedless_audio_mark_consumed(real_n);
+    size_t capacity = sizeof g_audio_tmp / (2 * sizeof(int16_t));
+    size_t n = seedless_audio_read(g_audio_tmp, capacity);
+    if (n == 0)
+        return;
+    seedless_audio_mark_consumed(n);
     if (audio_batch_cb)
         audio_batch_cb(g_audio_tmp, n);
     else if (audio_cb) {
@@ -999,7 +985,10 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
         if (hz > 1.0)
             info->timing.fps = hz;
     }
-    info->timing.sample_rate = (double)SEEDLESS_AUDIO_RATE;
+    /* The mixer produces 735 stereo frames per emulated video frame.
+     * Match the declared audio clock to the selected pacing rate so frontends
+     * resample continuously instead of dropping samples as their queue fills. */
+    info->timing.sample_rate = (SEEDLESS_AUDIO_RATE / 60.0) * info->timing.fps;
 }
 
 void retro_set_controller_port_device(unsigned port, unsigned device)
@@ -1052,6 +1041,9 @@ void retro_run(void)
     input.keys_mask = 0;
     poll_touch(&input);
     nds_input_set(g_nds, &input);
+
+    /* Queue ready samples before the 3D flip wait can hold them back. */
+    present_audio();
 
     /* Bounded wait: never block RetroArch's menu / input forever if the
      * emu thread stalls before producing a flip. */

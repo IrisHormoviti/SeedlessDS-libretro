@@ -44,12 +44,14 @@ const SLInterfaceID SL_IID_ANDROIDSIMPLEBUFFERQUEUE = &iid_android_sbq;
 
 static int16_t g_ring[RING_FRAMES * 2];
 static size_t g_r_r, g_r_w;
+static size_t g_consumed_frames;
 static pthread_mutex_t g_ring_mu = PTHREAD_MUTEX_INITIALIZER;
 
 void seedless_audio_reset(void)
 {
     pthread_mutex_lock(&g_ring_mu);
     g_r_r = g_r_w = 0;
+    g_consumed_frames = 0;
     pthread_mutex_unlock(&g_ring_mu);
 }
 
@@ -108,7 +110,6 @@ size_t seedless_audio_read(int16_t *out, size_t max_frames)
  * buffer_samples counts int16 values (2 per stereo frame). */
 void seedless_audio_mark_consumed(size_t frames)
 {
-    static size_t s_acc;
     uint32_t samples_per_buf;
     uint32_t frames_per_buf;
 
@@ -120,9 +121,9 @@ void seedless_audio_mark_consumed(size_t frames)
         return;
     frames_per_buf = samples_per_buf / 2u;
 
-    s_acc += frames;
-    while (s_acc >= frames_per_buf) {
-        s_acc -= frames_per_buf;
+    g_consumed_frames += frames;
+    while (g_consumed_frames >= frames_per_buf) {
+        g_consumed_frames -= frames_per_buf;
         if (PLATFORM_AUDIO->queued > 0)
             PLATFORM_AUDIO->queued--;
         else
