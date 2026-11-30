@@ -1880,8 +1880,8 @@ void gpu3d_raster_native_translucent_band(uint8_t *machine, unsigned idx)
 void gpu3d_raster_band_draw_dispatch(unsigned char *machine) {
 
     gpu3d_band_header_t *cfg = (gpu3d_band_header_t *)(machine + GPU3D_BAND_HEADER_OFFSET);
-    uint32_t row_height = cfg->threads;
-    if (row_height > 12) return;
+    uint32_t threads = cfg->threads;
+    if (threads == 0 || threads > 12) return;
 
     gpu_t *a = cfg->gpu;
     gpu3d_t *b = cfg->gpu3d;
@@ -1893,11 +1893,16 @@ void gpu3d_raster_band_draw_dispatch(unsigned char *machine) {
     unsigned char *rows = a->raster.frame_front;
     gpu3d_band_bucket_t *list1 = a->bucket[0];
 
-    uint32_t strips = 12u / row_height;
-
-    for (uint32_t f = 0; ; ) {
-        uint32_t base = cfg->index;
-        uint32_t idx = f * row_height + base;
+    for (uint32_t next = cfg->index; ; ) {
+        uint32_t idx;
+        if (threads > 1) {
+            idx = recon_band_take();
+            if (idx >= 12u) return;
+        } else {
+            idx = next;
+            if (idx >= 12u) return;
+            next++;
+        }
         uint32_t y0 = idx << 4;
         uint32_t y1 = y0 + 16;
 
@@ -1918,10 +1923,6 @@ void gpu3d_raster_band_draw_dispatch(unsigned char *machine) {
 
         gpu3d_raster_finish_native_band(machine, rows + idx * 16u * GPU3D_BAND_ROW_BYTES,
                                       idx, cfg->pass);
-
-        f++;
-        if (f >= strips) return;
-        row_height = cfg->threads;
     }
 }
 

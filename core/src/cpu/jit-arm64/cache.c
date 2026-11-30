@@ -57,7 +57,7 @@ static uint64_t jit_native_hash_u64(uint64_t hash, uint64_t value);
 #define JIT_WARM_CACHE_VERSION 3u
 /* Keep a broad session history for multi-minute play sessions, but bound the
  * amount compiled synchronously during ROM startup to protect launch time. */
-#define JIT_WARM_CACHE_MAX_ENTRIES 8192u
+#define JIT_WARM_CACHE_MAX_ENTRIES 32768u
 #define JIT_WARM_CACHE_PREWARM_ENTRIES 2048u
 #define JIT_WARM_CACHE_SIGNATURE_HALFWORDS 4u
 /* Bound speculative branch-target compiles during each emulated frame. */
@@ -1738,61 +1738,41 @@ uint32_t jit_watch_write_notify(unsigned char *machine, uint32_t dir)
     uint32_t low_bits = (uint32_t)(mark & 0x7f);
     uint32_t next = (low_bits < 0xfu) ? low_bits + 1u : low_bits;
 
-    if ((mark & JIT_ITCM_HAS_VARIANTS) != 0) {
-        uint32_t busy = arena->itcm_variant_count;
-        uint32_t key = rd32(PT(machine)->bus->itcm + (uint64_t)idx * 4u);
-        jit_itcm_variant_t *ent = arena->itcm_variant;
-        uint64_t i = 0;
-        int found = 0;
-        int full = 0;
-
-        if (busy != 0) {
-
-            int look_dir = (ent->word == key);
-            for (;;) {
-                if (look_dir && ent->pc == dir) {
-                    found = 1;
-                    break;
-                }
-                i++;
-                ent++;
-                if (i >= (uint64_t)busy) {
-                    full = ((uint32_t)i > 0xfu);
-                    break;
-                }
-                look_dir = (ent->word == key);
-            }
-        }
-
-        if (found) {
-
-            arena->itcm_arm_blocks[idx] = (uint32_t)(ent->block - (uint8_t *)arena);
-            jit_block_lookup_invalidate(machine, dir);
-            return 0;
-        }
-
-        if (!full) {
-
-            jit_itcm_variant_t *e = &arena->itcm_variant[i];
-            Fn341e0Block compile = jit_cache_lookup_or_compile;
-            void *block;
-
-            e->word = key;
-            e->pc = dir;
-            arena->itcm_arm_blocks[idx] = 0;
-            jit_block_lookup_invalidate(machine, dir);
-
-            block = compile(machine, dir);
-
-            e->block = (uint8_t *)block;
-            arena->itcm_variant_count = (uint32_t)i + 1u;
-            return 0;
-        }
-
+    /* Start variant tracking on the first write to compiled ITCM. A write to
+     * executable memory only changes the translation at this PC, so retire
+     * and rebuild that entry instead of flushing every JIT region. */
+    if ((mark & JIT_ITCM_HAS_VARIANTS) == 0) {
+        mark = (uint8_t)(next | JIT_ITCM_HAS_VARIANTS);
+        *pcont = mark;
     }
 
-    *pcont = (uint8_t)(next | (uint32_t)(mark & 0x80u));
-    return 1;
+    uint32_t busy = arena->itcm_variant_count;
+    if (busy > JIT_ITCM_VARIANTS) busy = JIT_ITCM_VARIANTS;
+    uint32_t key = rd32(PT(machine)->bus->itcm + (uint64_t)idx * 4u);
+    jit_itcm_variant_t *ent = arena->itcm_variant;
+    for (uint32_t i = 0; i < busy; i++, ent++) {
+        if (ent->word == key && ent->pc == dir) {
+            arena->itcm_arm_blocks[idx] =
+                (uint32_t)(ent->block - (uint8_t *)arena);
+            jit_block_lookup_invalidate(machine, dir);
+            return 0;
+        }
+    }
+
+    uint32_t slot;
+    if (busy < JIT_ITCM_VARIANTS) {
+        slot = busy;
+        arena->itcm_variant_count = busy + 1u;
+    } else {
+        slot = (uint32_t)(arena->unmapped_2[0]++ % JIT_ITCM_VARIANTS);
+    }
+    jit_itcm_variant_t *entry = &arena->itcm_variant[slot];
+    entry->word = key;
+    entry->pc = dir;
+    arena->itcm_arm_blocks[idx] = 0;
+    jit_block_lookup_invalidate(machine, dir);
+    entry->block = (uint8_t *)((Fn341e0Block)jit_cache_lookup_or_compile)(machine, dir);
+    return 0;
 }
 
 uint32_t jit_watch_write16(unsigned char *machine, uint32_t dir) {
@@ -2482,6 +2462,19 @@ static void jit_cache_clear_dispatch(arm_t *cpu)
     memset(jit_block_lookup_secondary, 0, sizeof jit_block_lookup_secondary);
 }
 
+static inline int jit_main_ram_pc_affected(uint32_t address,
+                                            uint32_t page,
+                                            uint32_t previous_page)
+{
+    if ((address >> 24) != 2u)
+        return 0;
+    uint32_t offset = address & (2u * JIT_MAIN_RAM_BANK_BYTES - 1u);
+    uint32_t code_page = offset >> 16;
+    if (code_page == page)
+        return 1;
+    return code_page == previous_page && (offset & 0xffffu) >= 0xe000u;
+}
+
 void jit_cache_flush_arm9_store(uint8_t *ctx, uint32_t address)
 {
     arm_t *cpu = CPU(ctx);
@@ -2504,19 +2497,46 @@ void jit_cache_flush_arm9_store(uint8_t *ctx, uint32_t address)
 
     jit_cache_clear_dispatch(cpu);
     size_t half = JIT_MAIN_RAM_HASH_ENTRIES / 2;
-    memset(&arena->main_ram_blocks[bank * half], 0,
-           half * sizeof arena->main_ram_blocks[0]);
+    uint32_t page = (address & ram_mask) >> 16;
+    uint32_t previous_page = (page + 63u) & 63u;
+    if (jit_main_ram_bank(0x02000000u + (previous_page << 16)) != bank)
+        previous_page = page;
+    uintptr_t arena_base = (uintptr_t)arena;
 
-    size_t groups = JIT_MAIN_RAM_BANK_BYTES >> 16;
-    for (size_t i = bank * groups; i < (bank + 1) * groups; i++) {
-        uint32_t mask = bus->main_ram_page_bits[i];
-        bus->main_ram_page_bits[i] = 0;
-        if (mask)
-            clear_rows(mask, bus->main_ram_code_bits + i * 0x1000);
+    /* A generated ARM block is bounded to less than 8 KiB of guest code.
+     * Invalidate blocks starting in the modified 64 KiB page and the final
+     * 8 KiB before it, which covers blocks that cross the page boundary. */
+    for (size_t i = 0; i < half; i++) {
+        jit_hash_entry_t *entry = &arena->main_ram_blocks[bank * half + i];
+        if (jit_main_ram_pc_affected(entry->pc, page, previous_page))
+            entry->pc = 0;
+        if (jit_main_ram_pc_affected(entry->pc_2, page, previous_page))
+            entry->pc_2 = 0;
+
+        if (entry->offset_2 != 0) {
+            uint32_t *link = (uint32_t *)(arena_base + entry->offset_2 - 4u);
+            uint32_t node = rd32(link);
+            while (node != 0) {
+                uint8_t *candidate = (uint8_t *)arena_base + node;
+                uint32_t next = rd32(candidate);
+                if (jit_main_ram_pc_affected(rd32(candidate + 4), page,
+                                             previous_page))
+                    wr32(link, next);
+                else
+                    link = (uint32_t *)candidate;
+                node = next;
+            }
+        }
     }
 
+    uint32_t mask = bus->main_ram_page_bits[page];
+    bus->main_ram_page_bits[page] = 0;
+    if (mask)
+        clear_rows(mask, bus->main_ram_code_bits + (size_t)page * 0x1000);
+
     arm_t *other = cpu->partner;
-    if (other->jit_block && jit_main_ram_bank(other->pc) == bank) {
+    if (other->jit_block &&
+        jit_main_ram_pc_affected(other->pc, page, previous_page)) {
         uint32_t header = rd32(other->jit_block - 12);
         uint32_t start = rd32((uint8_t *)arena + header + 4);
         other->pc = start;
@@ -2612,6 +2632,7 @@ int32_t jit_cache_flush(uint8_t *ctx, uint32_t arg) {
         }
         ((fn_memset)sym_libc_memset)(CPU(q)->itcm_thumb_blocks, 0, 0x10000);
         ar->itcm_variant_count = 0;
+        ar->unmapped_2[0] = 0;
         jit_arena_regions_pair1((unsigned char *)ar);
 
         if (is_one && (f >> 25) == 0)

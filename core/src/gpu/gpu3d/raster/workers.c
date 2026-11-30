@@ -93,6 +93,9 @@ void gpu3d_raster_frame_dispatch(gpu_t *gpu, uint32_t mode) {
         boss_hdr->pass = (uint8_t)batch;
         uint32_t threads = recon_threads_3d(*(uint32_t *)(g + 1168));
 
+        if (threads > 1)
+            recon_band_reset();
+
         unsigned char *boss = C0;
 
         if (threads > 1) {
