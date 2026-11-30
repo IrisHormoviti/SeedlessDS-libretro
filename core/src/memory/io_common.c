@@ -102,6 +102,7 @@ static struct {
     uint8_t client_steady_60hz;
     uint8_t block_beacon_irq14;
     uint8_t is_mp_client;
+    uint8_t is_mp_host;
     uint8_t mp_frame_paced;
     uint8_t trace_count;
 } wifi_hle_ext;
@@ -1323,8 +1324,22 @@ static void wifi_beacon_tick(bus_t *bus, uint64_t elapsed_cycles, uint64_t elaps
             count--;
             wifi_wr16(WIFI_REG(bus, 0x134), count);
             if (!count) {
+                unsigned mode = wifi_rd16(WIFI_REG(bus, 0x006)) & 7u;
+                int apassoc = memcmp(WIFI_REG(bus, 0x020), ap_mac, 6) == 0;
+                int autosleep;
+
                 wifi_raise(bus, 1u << 13);
-                if (!(wifi_rd16(WIFI_REG(bus, 0x006)) & 7u) &&
+                if (mode == 3u ||
+                    (wifi_hle_ext.is_mp_host && !wifi_hle_ext.is_mp_client))
+                    autosleep = 0;
+                else if (apassoc)
+                    autosleep = mode == 0u;
+                else if (mode == 2u &&
+                         !(wifi_rd16(WIFI_REG(bus, 0x038)) & 1u))
+                    autosleep = 0;
+                else
+                    autosleep = 1;
+                if (autosleep &&
                     !(wifi_rd16(WIFI_REG(bus, 0x038)) & (1u << 1)))
                     wifi_update_power_status(bus, -1);
             }
@@ -2166,6 +2181,7 @@ void wifi_mmio_write16(bus_t *bus, uint32_t off, uint16_t value)
             return;
         case 0x080: /* W_TXSlotBeacon is scheduled by W_BeaconCount1. */
             wifi_wr16(WIFI_REG(bus, 0x080), mid);
+            wifi_hle_ext.is_mp_host = (mid & 0x8000u) != 0;
             return;
         case 0x058: case 0x062:
             if (off == 0x058u)
