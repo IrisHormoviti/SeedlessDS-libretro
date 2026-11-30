@@ -137,6 +137,15 @@ static void wifi_leave_mp_client(void)
     wifi_mp_host_packet.reply_wait_until = 0;
 }
 
+static void wifi_notify_mp_host(void)
+{
+    const nds_platform_network_t *net = &nds_platform_default()->network;
+
+    if (net->wireless_mp_host)
+        net->wireless_mp_host(nds_platform_default()->user,
+            wifi_hle_ext.is_mp_host);
+}
+
 static struct {
     uint64_t tx;
     uint64_t tx_beacon;
@@ -2200,6 +2209,7 @@ void wifi_mmio_write16(bus_t *bus, uint32_t off, uint16_t value)
         case 0x080: /* W_TXSlotBeacon is scheduled by W_BeaconCount1. */
             wifi_wr16(WIFI_REG(bus, 0x080), mid);
             wifi_hle_ext.is_mp_host = (mid & 0x8000u) != 0;
+            wifi_notify_mp_host();
             return;
         case 0x058: case 0x062:
             if (off == 0x058u)

@@ -141,6 +141,8 @@ typedef struct nds_platform_network {
     int (*wireless_wait_for_mp_ack)(void *user, uint64_t timestamp);
     /* Enable adaptive host reply polling and client runahead for netpacket. */
     int (*wireless_adaptive_pacing)(void *user);
+    /* Non-zero while the guest is advertising as a multiplayer host. */
+    void (*wireless_mp_host)(void *user, int active);
     int (*ethernet_enabled)(void *user);
     int (*ethernet_send)(void *user, const void *frame, size_t length);
     int (*ethernet_receive)(void *user, void *frame, size_t capacity);

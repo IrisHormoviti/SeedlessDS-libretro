@@ -78,7 +78,9 @@ static _Atomic int session_active_flag;
 static _Atomic uint64_t mp_rtt_ewma_us = 50000u;
 static _Atomic unsigned wifi_exp_mask = 0u;
 static retro_environment_t link_environment;
-static int link_announced;
+static int link_radio;
+static int link_mp;
+static int link_announced = -1;
 static unsigned mp_reply_wait_ms(void);
 static retro_log_printf_t melonds_log_cb;
 static int session_started;
@@ -772,9 +774,9 @@ void seedless_network_set_internet_enabled(int enabled)
     atomic_store(&internet_enabled, enabled != 0);
 }
 
-static void announce_wireless_link(int up)
+static void announce_wireless_link(void)
 {
-    int state = up != 0;
+    int state = (link_radio ? 1 : 0) | (link_mp ? 2 : 0);
 
     if (state == link_announced)
         return;
@@ -785,7 +787,9 @@ static void announce_wireless_link(int up)
 
 void seedless_network_shutdown(void)
 {
-    announce_wireless_link(0);
+    link_radio = 0;
+    link_mp = 0;
+    announce_wireless_link();
     seedless_direct_lan_shutdown();
     seedless_melonds_lan_shutdown();
     if (nat_context) {
@@ -804,7 +808,8 @@ static int wireless_start(void *user)
     pthread_mutex_unlock(&queue_mutex);
     if (!enabled)
         return 0;
-    announce_wireless_link(1);
+    link_radio = 1;
+    announce_wireless_link();
     if (using_melonds()) {
         atomic_store(&melonds_begin_requested, 1);
         return seedless_melonds_lan_ready();
@@ -827,7 +832,9 @@ static int wireless_get_local_mac(void *user, uint8_t mac[6])
 static void wireless_stop(void *user)
 {
     (void)user;
-    announce_wireless_link(0);
+    link_radio = 0;
+    link_mp = 0;
+    announce_wireless_link();
     pthread_mutex_lock(&queue_mutex);
     direct_wanted = 0;
     pthread_mutex_unlock(&queue_mutex);
@@ -917,6 +924,13 @@ static int wireless_adaptive_pacing(void *user)
     (void)user;
     return atomic_load(&sync_mode) == SEEDLESS_WIRELESS_SYNC_ADAPTIVE &&
         !using_melonds() && network_active();
+}
+
+static void wireless_mp_host(void *user, int active)
+{
+    (void)user;
+    link_mp = active != 0;
+    announce_wireless_link();
 }
 
 static uint16_t wireless_collect_replies(void *user, void *data,
@@ -1294,6 +1308,7 @@ void seedless_network_platform_init(nds_platform_t *platform,
     platform->network.wireless_collect_replies = wireless_collect_replies;
     platform->network.wireless_wait_for_mp_ack = wireless_wait_for_mp_ack;
     platform->network.wireless_adaptive_pacing = wireless_adaptive_pacing;
+    platform->network.wireless_mp_host = wireless_mp_host;
     platform->network.ethernet_enabled = ethernet_enabled;
     platform->network.ethernet_send = ethernet_send;
     platform->network.ethernet_receive = ethernet_receive;
