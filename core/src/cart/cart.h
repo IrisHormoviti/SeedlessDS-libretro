@@ -25,10 +25,12 @@ typedef struct cart_regs {
 } cart_regs_t;
 
 typedef struct rom_image {
-    uint8_t unmapped_0[8];
+    int64_t fd;
     const uint8_t *data;
     uint32_t size;
     uint32_t secure_limit;
+    uint8_t unmapped_1[4];
+    uint8_t mapped;
 } rom_image_t;
 
 typedef struct slot2_sensor {

@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include "cart/startup_prefetch.h"
 #include "seedlessds/cpu_backend.h"
 #include <string.h>
 #include "hires_runtime.h"
@@ -259,6 +260,7 @@ void state_read_machine_blocks(uint8_t *machine, uint8_t *stream, uint32_t mode)
     /* nds_start_game skips warm-cache compilation when a savestate is pending.
      * At this point memory and CPU state are restored and the JIT cache has
      * been flushed, so validate and precompile the saved ROM PCs now. */
+    cart_startup_prefetch_stop_recording();
     jit_warm_cache_preload(machine, 2);
 
     arm9->debug.instruction_count = 0;

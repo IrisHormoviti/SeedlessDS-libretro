@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include "cart/startup_prefetch.h"
 #include <stddef.h>
 #include <setjmp.h>
 #include "hires_runtime.h"
@@ -529,6 +530,7 @@ int nds_close_files(cart_t *cart) {
         cart->slot2.file = 0;
     }
 
+    cart_startup_prefetch_close();
     archive_rom_reader_destroy((uint8_t *)(cart->rom));
     cart->rom = 0;
 

@@ -3,4 +3,5 @@ target_sources(recon_fn PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/cart.c
     ${CMAKE_CURRENT_LIST_DIR}/encrypt.c
     ${CMAKE_CURRENT_LIST_DIR}/slot2.c
+    ${CMAKE_CURRENT_LIST_DIR}/startup_prefetch.c
 )

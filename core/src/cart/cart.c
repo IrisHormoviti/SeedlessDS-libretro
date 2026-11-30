@@ -5,6 +5,7 @@
 #include "core/nds_state.h"
 #include "dma.h"
 #include "cart.h"
+#include "startup_prefetch.h"
 #include <string.h>
 #include <stddef.h>
 #include "seedlessds/platform.h"
@@ -473,23 +474,24 @@ uint64_t cart_boot_from_header(cart_t *ctx) {
     game_database_entry_t *ent = 0;
     if (ctx->use_user_database != 0) ent = (game_database_entry_t *)db_find_cartridge_entry(&ctx->database[1], code, title);
     if (ent == 0)     ent = (game_database_entry_t *)db_find_cartridge_entry(&ctx->database[0], code, title);
-    if (ent == 0) {
+    /* Skip the full-ROM scan when there are no CRCs to search. */
+    if (ent == 0 && ctx->database[0].count != 0) {
         uint32_t k = util_crc32_buffer_padded(rom, cfg->size);
         ent = (game_database_entry_t *)util_bsearch_key_by_id(&ctx->database[0], k);
-        if (ent == 0) {
-            /* melonDS ROMList: AB3E (Mario Hoops 3 on 3) and A2DE (New Super Mario Bros.) use 64 KiB EEPROM. */
-            if (code == 0x45334241u || code == 0x45443241u) {
-                void *b = ((fn_malloc)sym_libc_malloc)(0x10000);
-                ctx->backup_data = (uint8_t *)b;
-                spi_memory_mount(stream, 2, (unsigned char *)b, 0x10000, path, 0, dsv);
-                goto follows;
-            }
-            void *b = ((fn_malloc)sym_libc_malloc)(0x80000);
+    }
+    if (ent == 0) {
+        /* melonDS ROMList: AB3E (Mario Hoops 3 on 3) and A2DE (New Super Mario Bros.) use 64 KiB EEPROM. */
+        if (code == 0x45334241u || code == 0x45443241u) {
+            void *b = ((fn_malloc)sym_libc_malloc)(0x10000);
             ctx->backup_data = (uint8_t *)b;
-            spi_memory_mount(stream, 1, (unsigned char *)b, 0x80000, path, 0, dsv);
-            wr32(ctx->backup.jedec_id, 0x204013);
+            spi_memory_mount(stream, 2, (unsigned char *)b, 0x10000, path, 0, dsv);
             goto follows;
         }
+        void *b = ((fn_malloc)sym_libc_malloc)(0x80000);
+        ctx->backup_data = (uint8_t *)b;
+        spi_memory_mount(stream, 1, (unsigned char *)b, 0x80000, path, 0, dsv);
+        wr32(ctx->backup.jedec_id, 0x204013);
+        goto follows;
     }
     {
         uint32_t class = ent->save_type;
@@ -626,8 +628,9 @@ int cart_open_rom(cart_t *cart, char *path) {
     }
 
     cart->rom = (rom_image_t *)f;
-    if (cart->rom->size < 0x200)
+    if (cart->rom->size < CART_HEADER_SIZE)
         return -1;
+    cart_startup_prefetch_open(cart->rom, cfg_txt);
 
     {
         char *bar = last(path, '/');
@@ -820,6 +823,8 @@ void cart_command_execute(cart_t *ctx, uint32_t arg) {
             if (r >= ctx->rom->secure_limit) {
                 ctx->transfer_mode = 3;
                 ctx->data_word = 0xff;
+            } else if (block != 0) {
+                cart_startup_prefetch_record(r, block * 4);
             }
         } else {
             ctx->transfer_mode = 6;
