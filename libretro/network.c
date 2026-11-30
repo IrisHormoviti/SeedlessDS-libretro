@@ -20,6 +20,11 @@ extern int32_t seedless_nat_input(void *ctx, const uint8_t *data, size_t len);
 extern int32_t seedless_nat_receive(void *ctx, uint8_t *out, size_t capacity);
 
 #define WIFI_PACKET_CAPACITY 8192u
+/* Private libretro call that hands the wireless-link lifecycle to the
+ * frontend: data points at an int that is non-zero while the guest has its
+ * radio on. A frontend that does not answer it keeps its own network setup;
+ * ClamOS uses it to bring its access point up and down. */
+#define RETRO_ENVIRONMENT_SEEDLESS_WIRELESS_LINK (0x800000u | 0x534Cu)
 #define WIFI_PACKET_QUEUE 64u
 #define WIFI_WIRE_MAGIC 0x534c4453u /* "SDLS" */
 /* Emulated DS radio replies are expected immediately. Lockstep mode holds the
@@ -72,6 +77,8 @@ static _Atomic int tx_pending_count;
 static _Atomic int session_active_flag;
 static _Atomic uint64_t mp_rtt_ewma_us = 50000u;
 static _Atomic unsigned wifi_exp_mask = 0u;
+static retro_environment_t link_environment;
+static int link_announced;
 static unsigned mp_reply_wait_ms(void);
 static retro_log_printf_t melonds_log_cb;
 static int session_started;
@@ -765,8 +772,20 @@ void seedless_network_set_internet_enabled(int enabled)
     atomic_store(&internet_enabled, enabled != 0);
 }
 
+static void announce_wireless_link(int up)
+{
+    int state = up != 0;
+
+    if (state == link_announced)
+        return;
+    link_announced = state;
+    if (link_environment)
+        link_environment(RETRO_ENVIRONMENT_SEEDLESS_WIRELESS_LINK, &state);
+}
+
 void seedless_network_shutdown(void)
 {
+    announce_wireless_link(0);
     seedless_direct_lan_shutdown();
     seedless_melonds_lan_shutdown();
     if (nat_context) {
@@ -785,6 +804,7 @@ static int wireless_start(void *user)
     pthread_mutex_unlock(&queue_mutex);
     if (!enabled)
         return 0;
+    announce_wireless_link(1);
     if (using_melonds()) {
         atomic_store(&melonds_begin_requested, 1);
         return seedless_melonds_lan_ready();
@@ -807,6 +827,7 @@ static int wireless_get_local_mac(void *user, uint8_t mac[6])
 static void wireless_stop(void *user)
 {
     (void)user;
+    announce_wireless_link(0);
     pthread_mutex_lock(&queue_mutex);
     direct_wanted = 0;
     pthread_mutex_unlock(&queue_mutex);
@@ -1255,6 +1276,7 @@ void seedless_network_platform_init(nds_platform_t *platform,
         seedless_direct_lan_set_instance(instance ? instance : 1u);
     }
     pthread_once(&rx_cond_once, initialize_rx_cond);
+    link_environment = environment;
     if (environment) {
         struct retro_log_callback log_interface;
         if (environment(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &log_interface))
