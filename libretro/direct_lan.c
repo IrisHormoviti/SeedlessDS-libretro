@@ -24,6 +24,8 @@
 #define DIRECT_DISCOVERY_MS 1000u
 #define DIRECT_PEER_TIMEOUT_MS 6000u
 #define DIRECT_MAX_PEERS 16u
+#define DIRECT_RECENT_MAX 8u
+#define DIRECT_RECENT_TIMEOUT_MS 60000u
 #define DIRECT_PACKET_LIMIT 8192u
 #define DIRECT_HEADER_SIZE 36u
 
@@ -56,11 +58,18 @@ typedef struct direct_peer {
     size_t rx_len;
 } direct_peer_t;
 
+typedef struct direct_recent {
+    struct sockaddr_in addr;
+    uint64_t seen_ms;
+} direct_recent_t;
+
 static pthread_mutex_t state_mutex = PTHREAD_MUTEX_INITIALIZER;
 static seedless_direct_packet_fn receive_packet;
 static seedless_direct_log_fn log_message;
 static direct_peer_t peers[DIRECT_MAX_PEERS];
 static unsigned peer_count;
+static direct_recent_t recent_peers[DIRECT_RECENT_MAX];
+static unsigned recent_peer_count;
 static int udp_fd = -1;
 static int tcp_listen_fd = -1;
 static int wake_pipe[2] = { -1, -1 };
@@ -597,6 +606,48 @@ static void expire_peers(void)
     }
 }
 
+/* Called with state_mutex held. Keeps the last endpoints seen on UDP so a
+ * dropped TCP peer can be reached again without relying on broadcast. */
+static void remember_peer(const struct sockaddr_in *addr)
+{
+    uint64_t now = now_ms();
+    unsigned oldest = 0;
+
+    for (unsigned i = 0; i < recent_peer_count; i++) {
+        if (recent_peers[i].addr.sin_addr.s_addr == addr->sin_addr.s_addr &&
+            recent_peers[i].addr.sin_port == addr->sin_port) {
+            recent_peers[i].seen_ms = now;
+            return;
+        }
+        if (recent_peers[i].seen_ms < recent_peers[oldest].seen_ms)
+            oldest = i;
+    }
+    if (recent_peer_count < DIRECT_RECENT_MAX) {
+        recent_peers[recent_peer_count].addr = *addr;
+        recent_peers[recent_peer_count].seen_ms = now;
+        recent_peer_count++;
+    } else {
+        recent_peers[oldest].addr = *addr;
+        recent_peers[oldest].seen_ms = now;
+    }
+}
+
+/* Called with state_mutex held. */
+static void send_beacons_to_recent_locked(const uint8_t *packet, size_t length)
+{
+    uint64_t now = now_ms();
+
+    for (unsigned i = 0; i < recent_peer_count;) {
+        if (now - recent_peers[i].seen_ms > DIRECT_RECENT_TIMEOUT_MS) {
+            recent_peers[i] = recent_peers[recent_peer_count - 1];
+            recent_peer_count--;
+            continue;
+        }
+        send_datagram(packet, length, &recent_peers[i].addr);
+        i++;
+    }
+}
+
 /* Called with state_mutex held. */
 static void send_beacon_locked(void)
 {
@@ -604,6 +655,7 @@ static void send_beacon_locked(void)
     write_header(packet, DIRECT_BEACON, 0, local_instance, local_fingerprint,
                  0, 0, 0, 0);
     send_broadcast(packet, sizeof(packet));
+    send_beacons_to_recent_locked(packet, sizeof(packet));
     last_beacon_ms = now_ms();
 }
 
@@ -664,6 +716,7 @@ static void drain_udp_once(int fd)
             direct_peer_t *peer = NULL;
             struct sockaddr_in tcp_addr = from;
             tcp_addr.sin_port = htons(direct_port);
+            remember_peer(&tcp_addr);
             int is_new = peer_touch(&tcp_addr, header.instance,
                                     header.fingerprint, &peer);
             if (is_new) {
