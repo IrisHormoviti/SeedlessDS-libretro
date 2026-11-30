@@ -7,7 +7,12 @@ Build and deploy SeedlessDS to ClamOS and Android RetroArch, then launch the
 same ROM on both. Android RetroArch is started as the host; ClamOS joins it.
 
 Environment overrides:
-  CLAMOS_HOST          ClamOS address (default 192.168.31.27)
+  CLAMOS_HOST          ClamOS control address; naming it disables USB discovery
+                       (default: the USB debug link, else 192.168.31.27)
+  CLAMOS_WIRELESS_HOST ClamOS address the tablet sees on Wi-Fi, for the netplay
+                       peer check (default: CLAMOS_HOST when named, else
+                       192.168.31.27)
+  CLAMOS_NO_USB        1 skips the USB debug link and uses the Wi-Fi address
   CLAMOS_USER          SSH user (default root)
   CLAMOS_ROOT          ClamOS source checkout (default ~/Projects/ClamOS)
   CLAMOS_SYSROOT       ClamOS AArch64 sysroot (default: ClamOS trixie sysroot)
@@ -39,7 +44,9 @@ fi
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 CLAMOS_ROOT=${CLAMOS_ROOT:-"${HOME}/Projects/ClamOS"}
 CLAMOS_SYSROOT=${CLAMOS_SYSROOT:-"$CLAMOS_ROOT/build/sysroot/trixie-aarch64"}
-CLAMOS_HOST=${CLAMOS_HOST:-192.168.31.27}
+# shellcheck source=scripts/clamos-host.sh
+. "$ROOT/scripts/clamos-host.sh"
+clamos_resolve_host
 CLAMOS_USER=${CLAMOS_USER:-root}
 CLAMOS_BUILD_DIR=${CLAMOS_BUILD_DIR:-"$ROOT/build-device"}
 ANDROID_BUILD_DIR=${ANDROID_BUILD_DIR:-"$ROOT/build-android-current"}
@@ -306,7 +313,7 @@ else
 PEER_ROW=
 for _ in {1..30}; do
     PEER_ROW=$("${ADB[@]}" shell ss -tn state established 2>/dev/null | tr -d '\r' |
-        awk -v peer="$CLAMOS_HOST" '$0 ~ peer && $0 ~ /:55435([[:space:]]|$)/ { print; exit }')
+        awk -v peer="$CLAMOS_WIRELESS_HOST" '$0 ~ peer && $0 ~ /:55435([[:space:]]|$)/ { print; exit }')
     [[ -n "$PEER_ROW" ]] && break
     sleep 1
 done

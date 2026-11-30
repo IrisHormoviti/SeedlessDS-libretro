@@ -76,9 +76,12 @@ if [[ -z "$BASE_LOG_DIR" ]]; then
 fi
 mkdir -p "$BASE_LOG_DIR"
 
-CLAMOS_HOST=${CLAMOS_HOST:-192.168.31.27}
+# shellcheck source=scripts/clamos-host.sh
+. "$ROOT/scripts/clamos-host.sh"
+clamos_resolve_host
 CLAMOS_USER=${CLAMOS_USER:-root}
 CLAMOS_PASSWORD=${CLAMOS_PASSWORD:-clam}
+export CLAMOS_HOST CLAMOS_WIRELESS_HOST CLAMOS_USER CLAMOS_PASSWORD
 
 echo "========================================"
 echo "Wireless Experiment Runner (with --trace)"

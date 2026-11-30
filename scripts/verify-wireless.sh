@@ -116,6 +116,9 @@ done
 
 if [[ "${1:-}" == "--logs" ]]; then
     echo "=== 3. Pulling live Android & ClamOS wireless logs ==="
+    # shellcheck source=scripts/clamos-host.sh
+    . "$ROOT/scripts/clamos-host.sh"
+    clamos_resolve_host
     ADB_SERIAL=$(adb devices | awk 'NR>1 && $2=="device" {print $1; exit}')
     if [[ -n "$ADB_SERIAL" ]]; then
         TMP_ANDROID=$(mktemp /tmp/android_wireless.XXXXXX)
@@ -128,6 +131,6 @@ if [[ "${1:-}" == "--logs" ]]; then
     fi
     echo "--- ClamOS (last 3 intervals) ---"
     sshpass -p "${CLAMOS_PASSWORD:-clam}" ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 \
-        root@"${CLAMOS_HOST:-192.168.31.27}" "cat /tmp/clam-app-manager/last-launch-output" | \
+        root@"$CLAMOS_HOST" "cat /tmp/clam-app-manager/last-launch-output" | \
         grep -E "direct LAN:|wifi handshake|netpacket stats|pace stats" | tail -n 12 || true
 fi

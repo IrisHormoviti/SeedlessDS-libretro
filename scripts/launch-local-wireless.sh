@@ -23,6 +23,10 @@ Usage: launch-local-wireless.sh [options] [rom]
 
 Launch deployed SeedlessDS builds on ClamOS and Android tablet.
 
+ClamOS is reached over the USB debug link when the cable is in its USB-C data
+port, so control keeps working while its radio is off or hosting the local
+wireless access point. Set CLAMOS_HOST to name another address.
+
 ROM shortcuts:
   3on3, hoops    Mario Hoops 3 on 3 (USA).nds
   mkds, kart     Mario Kart DS (USA) (En,Fr,De,Es,It).nds

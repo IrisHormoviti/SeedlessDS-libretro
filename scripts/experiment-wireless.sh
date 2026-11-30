@@ -58,6 +58,12 @@ for arg in "$@"; do
 done
 
 ADB_SERIAL=$(adb devices | awk 'NR>1 && $2=="device" {print $1; exit}')
+
+# shellcheck source=scripts/clamos-host.sh
+. "$ROOT/scripts/clamos-host.sh"
+clamos_resolve_host
+export CLAMOS_HOST CLAMOS_WIRELESS_HOST
+
 if [[ -z "$ADB_SERIAL" ]]; then
     echo "No online ADB device found" >&2
     exit 1
@@ -70,7 +76,7 @@ fi
 echo "=== Setting wireless experiment mask: $MASK ($PRESET) ==="
 adb -s "$ADB_SERIAL" shell "echo $MASK > /storage/emulated/0/RetroArch/system/seedless_wifi_exp.txt"
 sshpass -p "${CLAMOS_PASSWORD:-clam}" ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 \
-    root@"${CLAMOS_HOST:-192.168.31.27}" \
+    root@"$CLAMOS_HOST" \
     "mkdir -p /home/.config/clam-libretro/system && echo $MASK > /home/.config/clam-libretro/system/seedless_wifi_exp.txt"
 
 if [[ "$DO_BUILD" == 1 ]]; then
