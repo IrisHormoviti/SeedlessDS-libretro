@@ -488,7 +488,7 @@ L_jit_mem_write8_arm9_5_changed:
     str  w0, [x28, #9148]
     mov  x0, x28
     ldr  w1, [x28, #9012]
-    bl   jit_cache_flush
+    bl   jit_cache_flush_arm9_store
     ldr  w1, [x28, #9148]
     mov  x0, x28
     bl   jit_cache_lookup_or_compile
@@ -599,7 +599,7 @@ L_jit_mem_write16_arm9_5_changed:
     str  w0, [x28, #9148]
     mov  x0, x28
     ldr  w1, [x28, #9012]
-    bl   jit_cache_flush
+    bl   jit_cache_flush_arm9_store
     ldr  w1, [x28, #9148]
     mov  x0, x28
     bl   jit_cache_lookup_or_compile
@@ -746,7 +746,7 @@ L_jit_mem_write32_arm9_1:
     str  w0, [x28, #9148]
     mov  x0, x28
     ldr  w1, [x28, #9012]
-    bl   jit_cache_flush
+    bl   jit_cache_flush_arm9_store
     ldr  w1, [x28, #9148]
     mov  x0, x28
     bl   jit_cache_lookup_or_compile

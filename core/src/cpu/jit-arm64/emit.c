@@ -1485,6 +1485,11 @@ L_54:
 L_55:
     r8 = (uint32_t)r24 >> 24;
     if (r8 > 2) goto L_62;
+    if (r8 == 2 &&
+        (jit_main_ram_bank((uint32_t)r24) != jit_main_ram_bank(em->block_pc) ||
+         jit_main_ram_bank((uint32_t)r24 + (param_4 == 0 && param_5 == 0 ? 3u : 1u)) !=
+             jit_main_ram_bank(em->block_pc)))
+        goto L_3;
 L_56:
     arena = (const uint8_t *)cpu->jit_arena;
     r10 = ((uint32_t)r24 >> 7) & 0x7fffu;

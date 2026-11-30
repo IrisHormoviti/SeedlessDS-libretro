@@ -38,7 +38,18 @@ static inline uint32_t jit_dispatch_cache_index(uint32_t pc)
 {
     return ((pc >> 2) ^ (pc >> 12)) & (ARM_BLOCK_LOOKUP - 1u);
 }
-static void flush_cache_range(const uint8_t *first, const uint8_t *last);
+
+static inline uint32_t jit_main_ram_hash_index(uint32_t pc)
+{
+    uint32_t half = JIT_MAIN_RAM_HASH_ENTRIES / 2;
+    return (uint32_t)jit_main_ram_bank(pc) * half + ((pc >> 2) & (half - 1));
+}
+typedef struct jit_code_range {
+    const uint8_t *start;
+    const uint8_t *end;
+} jit_code_range_t;
+
+static void flush_code_ranges(const jit_code_range_t *ranges, size_t count);
 static uint64_t jit_native_mapping_signature(const nds_t *nds);
 static uint64_t jit_native_hash_u64(uint64_t hash, uint64_t value);
 
@@ -49,6 +60,8 @@ static uint64_t jit_native_hash_u64(uint64_t hash, uint64_t value);
 #define JIT_WARM_CACHE_MAX_ENTRIES 8192u
 #define JIT_WARM_CACHE_PREWARM_ENTRIES 2048u
 #define JIT_WARM_CACHE_SIGNATURE_HALFWORDS 4u
+/* Bound speculative branch-target compiles during each emulated frame. */
+#define JIT_EAGER_TARGETS_PER_FRAME 64u
 #define JIT_NATIVE_CACHE_MAGIC 0x4e4a5344u
 #define JIT_NATIVE_CACHE_VERSION 2u
 #ifndef SEEDLESS_JIT_NATIVE_CACHE_ABI
@@ -201,6 +214,64 @@ static uint32_t jit_warm_cache_game_code;
 static uint32_t jit_warm_cache_rom_size;
 static uint32_t jit_warm_cache_header_crc;
 static uint8_t jit_warm_cache_enabled;
+
+/* Index the warm manifest without moving entries on the compile path. */
+#define JIT_WARM_CACHE_HASH_BITS   15
+#define JIT_WARM_CACHE_HASH_SIZE   (1u << JIT_WARM_CACHE_HASH_BITS)
+#define JIT_WARM_CACHE_NONE        0xffffffffu
+
+static uint32_t jit_warm_cache_bucket[JIT_WARM_CACHE_HASH_SIZE];
+static uint32_t jit_warm_cache_next[JIT_WARM_CACHE_MAX_ENTRIES];
+static uint8_t jit_warm_cache_referenced[JIT_WARM_CACHE_MAX_ENTRIES];
+static uint32_t jit_warm_cache_clock;
+static uint32_t jit_eager_targets_left = UINT32_MAX;
+
+static uint32_t jit_warm_cache_hash(uint32_t pc, uint32_t cpu)
+{
+    uint32_t h = ((pc >> 1) * 2654435761u) ^ (cpu * 0x9e3779b9u);
+    return h >> (32 - JIT_WARM_CACHE_HASH_BITS);
+}
+
+static uint32_t jit_warm_cache_find(uint32_t pc, uint32_t cpu)
+{
+    for (uint32_t i = jit_warm_cache_bucket[jit_warm_cache_hash(pc, cpu)];
+         i != JIT_WARM_CACHE_NONE; i = jit_warm_cache_next[i]) {
+        if (jit_warm_cache_entries[i].pc == pc &&
+            jit_warm_cache_entries[i].cpu == cpu)
+            return i;
+    }
+    return JIT_WARM_CACHE_NONE;
+}
+
+static void jit_warm_cache_unlink(uint32_t index)
+{
+    uint32_t h = jit_warm_cache_hash(jit_warm_cache_entries[index].pc,
+                                     jit_warm_cache_entries[index].cpu);
+    uint32_t *p = &jit_warm_cache_bucket[h];
+    while (*p != JIT_WARM_CACHE_NONE && *p != index)
+        p = &jit_warm_cache_next[*p];
+    if (*p == index)
+        *p = jit_warm_cache_next[index];
+}
+
+static void jit_warm_cache_link(uint32_t index)
+{
+    uint32_t h = jit_warm_cache_hash(jit_warm_cache_entries[index].pc,
+                                     jit_warm_cache_entries[index].cpu);
+    jit_warm_cache_next[index] = jit_warm_cache_bucket[h];
+    jit_warm_cache_bucket[h] = index;
+}
+
+static void jit_warm_cache_reindex(void)
+{
+    for (uint32_t i = 0; i < JIT_WARM_CACHE_HASH_SIZE; i++)
+        jit_warm_cache_bucket[i] = JIT_WARM_CACHE_NONE;
+    for (uint32_t i = 0; i < jit_warm_cache_count; i++) {
+        jit_warm_cache_link(i);
+        jit_warm_cache_referenced[i] = jit_warm_cache_entries[i].samples != 0;
+    }
+    jit_warm_cache_clock = 0;
+}
 static char jit_warm_cache_path[0x410];
 static char jit_native_cache_path[0x410];
 static int jit_native_cache_root_fd = -1;
@@ -241,6 +312,7 @@ static uint8_t jit_warm_profile_preloading;
 
 void jit_warm_cache_clear(void)
 {
+    jit_eager_targets_left = UINT32_MAX;
     jit_warm_cache_enabled = 0;
     jit_warm_cache_count = 0;
     jit_warm_cache_preload_count = 0;
@@ -253,6 +325,7 @@ void jit_warm_cache_clear(void)
     jit_native_cache_complete = 0;
     jit_native_cache_block_dependency_overflow = 0;
     jit_native_cache_initial_mapping_signature = 0;
+    jit_warm_cache_reindex();
 #if defined(SEEDLESS_JIT_PROFILE)
     memset(jit_native_mapping_initial_checkpoints, 0,
            sizeof jit_native_mapping_initial_checkpoints);
@@ -987,15 +1060,15 @@ static int jit_native_cache_try_restore(nds_t *nds)
     memset(nds->arm7.block_lookup, 0, sizeof nds->arm7.block_lookup);
     memset(jit_block_lookup_secondary, 0, sizeof jit_block_lookup_secondary);
 
-    flush_cache_range(live->code_main_ram, live->region[JIT_REGION_MAIN_RAM].code);
-    flush_cache_range(live->code_main_ram + JIT_CODE_MAIN_RAM_SIZE,
-                      live->region[JIT_REGION_MAIN_RAM].table);
-    flush_cache_range(live->code_other, live->region[JIT_REGION_OTHER].code);
-    flush_cache_range(live->code_other + JIT_CODE_OTHER_SIZE,
-                      live->region[JIT_REGION_OTHER].table);
-    flush_cache_range(live->code_itcm, live->region[JIT_REGION_ITCM].code);
-    flush_cache_range(live->code_itcm + JIT_CODE_ITCM_SIZE,
-                      live->region[JIT_REGION_ITCM].table);
+    const jit_code_range_t restored[] = {
+        {live->code_main_ram, live->region[JIT_REGION_MAIN_RAM].code},
+        {live->region[JIT_REGION_MAIN_RAM].table, live->code_main_ram + JIT_CODE_MAIN_RAM_SIZE},
+        {live->code_other, live->region[JIT_REGION_OTHER].code},
+        {live->region[JIT_REGION_OTHER].table, live->code_other + JIT_CODE_OTHER_SIZE},
+        {live->code_itcm, live->region[JIT_REGION_ITCM].code},
+        {live->region[JIT_REGION_ITCM].table, live->code_itcm + JIT_CODE_ITCM_SIZE},
+    };
+    flush_code_ranges(restored, sizeof restored / sizeof restored[0]);
 
     nds->arm9.jit_block =
         (uint8_t *)jit_cache_lookup_or_compile(&nds->arm9, nds->arm9.pc) + 8;
@@ -1365,8 +1438,9 @@ void jit_warm_cache_begin(unsigned char *machine)
             jit_warm_cache_entries[valid_count++] = entry;
         }
         jit_warm_cache_count = valid_count;
-        /* Keep the highest-sampled blocks from the entire manifest, with
-         * newest entries winning ties. The file is oldest-to-newest. */
+        jit_warm_cache_reindex();
+        /* Keep the highest-sampled blocks from the entire manifest. Visit
+         * later file entries first to keep the tie break deterministic. */
         jit_warm_cache_preload_count = 0;
         for (uint32_t i = valid_count; i != 0; i--) {
             jit_warm_cache_entry_t entry = jit_warm_cache_entries[i - 1];
@@ -1435,6 +1509,10 @@ void jit_warm_cache_preload(unsigned char *machine, int allow)
     if (allow == 1 && jit_native_cache_try_restore(nds))
         return;
 
+    /* Preload is synchronous and deliberately follows reachable branches. */
+    uint32_t eager_targets_left = jit_eager_targets_left;
+    jit_eager_targets_left = UINT32_MAX;
+
 #if defined(SEEDLESS_JIT_PROFILE)
     jit_warm_profile_loaded = jit_warm_cache_preload_count;
     jit_warm_profile_preloading = 1;
@@ -1473,9 +1551,15 @@ void jit_warm_cache_preload(unsigned char *machine, int allow)
         jit_warm_cache_seed_entry(&nds->arm9, rd32(header + 40), rd32(header + 44));
         jit_warm_cache_seed_entry(&nds->arm7, rd32(header + 56), rd32(header + 60));
     }
+    jit_eager_targets_left = eager_targets_left;
 #if defined(SEEDLESS_JIT_PROFILE)
     jit_warm_profile_preloading = 0;
 #endif
+}
+
+void jit_cache_begin_frame(void)
+{
+    jit_eager_targets_left = JIT_EAGER_TARGETS_PER_FRAME;
 }
 
 void jit_warm_cache_profile_read(uint64_t *loaded, uint64_t *signature_skips,
@@ -1511,41 +1595,35 @@ void jit_warm_cache_record(void *ctx, uint32_t pc)
         return;
 
     uint32_t cpu = CPU(ctx)->is_arm9 != 0;
-    uint32_t index = jit_warm_cache_count;
-    for (uint32_t i = 0; i < jit_warm_cache_count; i++) {
-        if (jit_warm_cache_entries[i].pc == pc &&
-            jit_warm_cache_entries[i].cpu == cpu) {
-            index = i;
-            break;
+    uint32_t index = jit_warm_cache_find(pc, cpu);
+    if (index != JIT_WARM_CACHE_NONE) {
+        if (jit_warm_cache_entries[index].signature != signature) {
+            jit_warm_cache_entries[index].samples = 0;
+            jit_warm_cache_referenced[index] = 0;
         }
-    }
-    if (index < jit_warm_cache_count) {
-        uint32_t samples = jit_warm_cache_entries[index].signature == signature
-            ? jit_warm_cache_entries[index].samples : 0;
-        memmove(&jit_warm_cache_entries[index],
-                &jit_warm_cache_entries[index + 1],
-                (jit_warm_cache_count - index - 1) * sizeof(jit_warm_cache_entries[0]));
-        jit_warm_cache_count--;
-        jit_warm_cache_entries[jit_warm_cache_count++] =
-            (jit_warm_cache_entry_t){ pc, cpu, signature, samples };
+        jit_warm_cache_entries[index].signature = signature;
         return;
     }
 
-    if (jit_warm_cache_count == JIT_WARM_CACHE_MAX_ENTRIES) {
-        /* Evict the least sampled entry; ties evict the oldest one. */
-        uint32_t evict = 0;
-        for (uint32_t i = 1; i < jit_warm_cache_count; i++) {
-            if (jit_warm_cache_entries[i].samples <
-                jit_warm_cache_entries[evict].samples)
-                evict = i;
+    if (jit_warm_cache_count < JIT_WARM_CACHE_MAX_ENTRIES) {
+        index = jit_warm_cache_count++;
+    } else {
+        /* Give recently sampled blocks a second chance. Bound the search
+         * independently of the sample counts loaded from the manifest. */
+        for (uint32_t scanned = 0; ; scanned++) {
+            index = jit_warm_cache_clock;
+            jit_warm_cache_clock =
+                (index + 1u) % JIT_WARM_CACHE_MAX_ENTRIES;
+            if (!jit_warm_cache_referenced[index] || scanned == 7)
+                break;
+            jit_warm_cache_referenced[index] = 0;
         }
-        memmove(&jit_warm_cache_entries[evict],
-                &jit_warm_cache_entries[evict + 1],
-                (jit_warm_cache_count - evict - 1) * sizeof(jit_warm_cache_entries[0]));
-        jit_warm_cache_count--;
+        jit_warm_cache_unlink(index);
     }
-    jit_warm_cache_entries[jit_warm_cache_count++] =
+    jit_warm_cache_entries[index] =
         (jit_warm_cache_entry_t){ pc, cpu, signature, 0 };
+    jit_warm_cache_referenced[index] = 0;
+    jit_warm_cache_link(index);
 }
 
 void jit_warm_cache_sample(void *ctx, uint32_t pc)
@@ -1557,27 +1635,16 @@ void jit_warm_cache_sample(void *ctx, uint32_t pc)
         return;
 
     uint32_t cpu = CPU(ctx)->is_arm9 != 0;
-    uint32_t index = jit_warm_cache_count;
-    for (uint32_t i = 0; i < jit_warm_cache_count; i++) {
-        if (jit_warm_cache_entries[i].pc == pc &&
-            jit_warm_cache_entries[i].cpu == cpu) {
-            index = i;
-            break;
-        }
-    }
-    if (index == jit_warm_cache_count) {
+    uint32_t index = jit_warm_cache_find(pc, cpu);
+    if (index == JIT_WARM_CACHE_NONE) {
         jit_warm_cache_record(ctx, pc);
-        for (uint32_t i = 0; i < jit_warm_cache_count; i++) {
-            if (jit_warm_cache_entries[i].pc == pc &&
-                jit_warm_cache_entries[i].cpu == cpu) {
-                index = i;
-                break;
-            }
-        }
+        index = jit_warm_cache_find(pc, cpu);
     }
-    if (index < jit_warm_cache_count &&
-        jit_warm_cache_entries[index].samples != UINT32_MAX)
-        jit_warm_cache_entries[index].samples++;
+    if (index != JIT_WARM_CACHE_NONE) {
+        jit_warm_cache_referenced[index] = 1;
+        if (jit_warm_cache_entries[index].samples != UINT32_MAX)
+            jit_warm_cache_entries[index].samples++;
+    }
 
 }
 
@@ -1796,701 +1863,69 @@ uint32_t jit_watch_write32(unsigned char *machine, uint32_t dir) {
     }
 }
 
-static uint32_t *locate(unsigned char *t, uint32_t dir) {
-    unsigned char *map = *(unsigned char **)(t + 8);
-    if ((dir >> 25) == 0)
-        return &((bus_t *)map)->itcm_code_bits[(dir >> 6) & 0x1ff];
-
-    unsigned char *regions = *(unsigned char **)t;
-    unsigned char *e = regions + (uint64_t)(dir >> 23) * 96;
-    uint32_t *(*resolver)(void *, void *, uint32_t) =
-        *(uint32_t *(**)(void *, void *, uint32_t))(e + 80);
-    return resolver(map, e, dir);
-}
-
-uint32_t jit_watch_words_hit_1(unsigned char *machine, uint32_t dir) {
-    unsigned char *t = (unsigned char *)&PT(machine)->region;
-    uint32_t end = dir + 3;
-
-    uint32_t m_start = 0xFFFFFFFFu << ((dir >> 1) & 31);
-    uint32_t m_end = ~(0xFFFFFFFEu << ((end >> 1) & 31));
-
-    if ((end ^ dir) < 0x40) {
-        uint32_t *p = locate(t, dir);
-        if (p == 0)
-            return 0;
-        return ((m_start & m_end) & *p) != 0 ? 1 : 0;
-    }
-
-    uint32_t low = 0;
-    uint32_t *p1 = locate(t, dir);
-    if (p1 != 0)
-        low = ((*p1 & m_start) != 0) ? 1 : 0;
-
-    uint32_t *p2 = locate(t, end);
-    if (p2 == 0)
-        return low;
-    return (((*p2 & m_end) != 0) ? 1 : 0) | low;
-}
-
-static uint32_t *locate_5(unsigned char *t, uint32_t dir) {
-    unsigned char *map = *(unsigned char **)(t + 8);
-    if ((dir >> 25) == 0)
-        return &((bus_t *)map)->itcm_code_bits[(dir >> 6) & 0x1ff];
-
-    unsigned char *regions = *(unsigned char **)t;
-    unsigned char *e = regions + (uint64_t)(dir >> 23) * 96;
-    uint32_t *(*resolver)(void *, void *, uint32_t) =
-        *(uint32_t *(**)(void *, void *, uint32_t))(e + 80);
-    return resolver(map, e, dir);
-}
-
-uint32_t jit_watch_words_hit_2(unsigned char *machine, uint32_t dir) {
-    unsigned char *t = (unsigned char *)&PT(machine)->region;
-    uint32_t end = dir + 7;
-
-    uint32_t m_start = 0xFFFFFFFFu << ((dir >> 1) & 31);
-    uint32_t m_end = ~(0xFFFFFFFEu << ((end >> 1) & 31));
-
-    if ((end ^ dir) < 0x40) {
-        uint32_t *p = locate_5(t, dir);
-        if (p == 0)
-            return 0;
-        return ((m_start & m_end) & *p) != 0 ? 1 : 0;
-    }
-
-    uint32_t low = 0;
-    uint32_t *p1 = locate_5(t, dir);
-    if (p1 != 0)
-        low = ((*p1 & m_start) != 0) ? 1 : 0;
-
-    uint32_t *p2 = locate_5(t, end);
-    if (p2 == 0)
-        return low;
-    return (((*p2 & m_end) != 0) ? 1 : 0) | low;
-}
-
-static uint32_t *resolve(unsigned char *b, uint32_t a) {
-    unsigned char *table = *(unsigned char **)(b + 8);
-    if ((a >> 25) == 0)
-        return &((bus_t *)table)->itcm_code_bits[(a >> 6) & 0x1ff];
-
-    unsigned char *desc = *(unsigned char **)b + (uint64_t)(a >> 23) * 96;
-    return ((uint32_t *(*)(void *, void *, uint32_t))(*(void **)(desc + 80)))(
-               table, desc, a);
-}
-
-int jit_watch_words_hit_3(unsigned char *machine, uint32_t dir) {
-    unsigned char *b = (unsigned char *)&PT(machine)->region;
-
-    uint32_t end = dir + 0xb;
-    uint32_t m1 = 0xffffffffu << ((dir >> 1) & 31);
-    uint32_t m2 = (uint32_t)~(0xfffffffeu << ((end >> 1) & 31));
-
-    if ((end ^ dir) < 0x40) {
-        uint32_t *p = resolve(b, dir);
-        if (p == 0) return 0;
-        return ((m1 & m2) & *p) != 0;
-    }
-
-    uint32_t first_row;
-    uint32_t *p = resolve(b, dir);
-    first_row = (p == 0) ? 0 : ((*p & m1) != 0);
-
-    uint32_t *q = resolve(b, end);
-    if (q == 0) return (int)first_row;
-    return (int)(((*q & m2) != 0) | first_row);
-}
-
-static uint32_t *code_bits_word(unsigned char *t, uint32_t dir) {
-    unsigned char *map = *(unsigned char **)(t + 8);
-    if ((dir >> 25) == 0)
-        return &((bus_t *)map)->itcm_code_bits[(dir >> 6) & 0x1ff];
-
-    unsigned char *regions = *(unsigned char **)t;
-    unsigned char *e = regions + (uint64_t)(dir >> 23) * 96;
-    uint32_t *(*resolver)(void *, void *, uint32_t) =
-        *(uint32_t *(**)(void *, void *, uint32_t))(e + 80);
-    return resolver(map, e, dir);
-}
-
-uint32_t jit_watch_words_hit_4(unsigned char *machine, uint32_t dir) {
-    unsigned char *t = (unsigned char *)&PT(machine)->region;
-    uint32_t end = dir + 15;
-
-    uint32_t m_start = 0xFFFFFFFFu << ((dir >> 1) & 31);
-    uint32_t m_end = ~(0xFFFFFFFEu << ((end >> 1) & 31));
-
-    if ((end ^ dir) < 0x40) {
-        uint32_t *p = code_bits_word(t, dir);
-        if (p == 0)
-            return 0;
-        return ((m_start & m_end) & *p) != 0 ? 1 : 0;
-    }
-
-    uint32_t low = 0;
-    uint32_t *p1 = code_bits_word(t, dir);
-    if (p1 != 0)
-        low = ((*p1 & m_start) != 0) ? 1 : 0;
-
-    uint32_t *p2 = code_bits_word(t, end);
-    if (p2 == 0)
-        return low;
-    return (((*p2 & m_end) != 0) ? 1 : 0) | low;
-}
-#define STRIDE     96
-#define HANDLER_OFF 80
-typedef uint32_t *(*fn_resolve_t)(void *, void *, uint32_t);
-
-
-
-static uint32_t *resolve_8(uint8_t *ctx, uint32_t d)
+static const uint32_t *jit_watch_bitmap(pagetable_t *table, uint32_t address)
 {
-    uint8_t *table = (uint8_t *)rd_ptr(ctx + 8);
+    if ((address >> 25) == 0)
+        return &table->bus->itcm_code_bits[(address >> 6) & 0x1ff];
 
-    if ((d >> 25) == 0) {
-        uint32_t idx = (d >> 6) & 0x1ff;
-        return &((bus_t *)table)->itcm_code_bits[idx];
-    }
-
-    uint8_t *table_desc = (uint8_t *)rd_ptr(ctx);
-    uint8_t *desc = table_desc + (uint64_t)(d >> 23) * STRIDE;
-    fn_resolve_t fn = (fn_resolve_t)rd_ptr(desc + HANDLER_OFF);
-    return fn(table, desc, d);
+    bus_region_t *region = &table->region[address >> BUS_REGION_SHIFT];
+    uint32_t *(*lookup)(void *, void *, uint32_t) = region->bitmap_lookup[1];
+    return lookup(table->bus, region, address);
 }
 
-uint32_t jit_watch_words_hit_5(unsigned char *param_1, uint32_t param_2)
+static int jit_watch_words_hit(void *ctx, uint32_t address, uint32_t words)
 {
+    pagetable_t *table = PT(ctx);
+    uint32_t end = address + words * 4 - 1;
+    uint32_t low_mask = UINT32_MAX << ((address >> 1) & 31u);
+    uint32_t high_mask = ~(UINT32_C(0xfffffffe) << ((end >> 1) & 31u));
+    const uint32_t *first = jit_watch_bitmap(table, address);
+    int hit;
 
-    uint8_t *ctx = (uint8_t *)&PT(param_1)->region;
-
-    uint32_t dir = param_2;
-    uint32_t end = dir + 0x13;
-
-    uint32_t m_low = 0xffffffffu << ((dir >> 1) & 31);
-    uint32_t m_high = ~(0xfffffffeu << ((end >> 1) & 31));
-
-    if ((end ^ dir) < 0x40) {
-        uint32_t *p = resolve_8(ctx, dir);
-        if (p == 0)
-            return 0;
-        return ((m_low & m_high) & rd32(p)) != 0;
-    }
-
-    uint32_t bVar5 = 0;
-    uint32_t *p1 = resolve_8(ctx, dir);
-    if (p1 != 0)
-        bVar5 = (rd32(p1) & m_low) != 0;
-
-    uint32_t *p2 = resolve_8(ctx, end);
-    if (p2 == 0)
-        return bVar5;
-
-    return ((rd32(p2) & m_high) != 0) | bVar5;
-}
-#undef STRIDE
-#undef HANDLER_OFF
-#define ENTRY_STRIDE    96
-#define HANDLER_OFF 80
-typedef uint32_t *(*fn_get)(void *, void *, uint32_t);
-
-
-static uint32_t *resolve_9(uint8_t *base, uint32_t d) {
-    if ((d >> 25) == 0) {
-        uint8_t *table = (uint8_t *)rd_ptr(base + 8);
-        return &((bus_t *)table)->itcm_code_bits[(d >> 6) & 0x1ff];
-    }
-    uint8_t *regions = (uint8_t *)rd_ptr(base);
-    uint8_t *ent = regions + (size_t)(d >> 23) * ENTRY_STRIDE;
-    fn_get m = (fn_get)rd_ptr(ent + HANDLER_OFF);
-    return m(rd_ptr(base + 8), ent, d);
-}
-
-int jit_watch_words_hit_6(uint8_t *ctx, uint32_t dir) {
-
-    uint32_t end = dir + 0x17;
-
-    uint32_t m_start = 0xffffffffu << ((dir >> 1) & 31);
-    uint32_t m_end = ~(0xfffffffeu << ((end >> 1) & 31));
-
-    uint8_t *base = (uint8_t *)&PT(ctx)->region;
-
-    if (((end ^ dir) & 0xffffffffu) < 0x40u) {
-
-        uint32_t *p = resolve_9(base, dir);
-        if (!p) return 0;
-        return (*p & (m_start & m_end)) != 0;
-    }
-
-    int low;
-    uint32_t *p1 = resolve_9(base, dir);
-    if (!p1) {
-        low = 0;
+    if ((address ^ end) < 64) {
+        hit = first && (*first & low_mask & high_mask);
     } else {
-        low = (*p1 & m_start) != 0;
+        const uint32_t *last = jit_watch_bitmap(table, end);
+        hit = (first && (*first & low_mask)) || (last && (*last & high_mask));
     }
 
-    uint32_t *p2 = resolve_9(base, end);
-    if (!p2) return low;
+    if (hit && (address >> 24) == 2) {
+        /* STM has already written these words. Remember them like the
+         * single-store watch helpers so recompilation reads mutable literals
+         * at runtime instead of embedding them and triggering more flushes. */
+        uint32_t *written = CPU(ctx)->jit_arena->main_ram_written_words;
+        for (uint32_t word = address & ~3u; word <= end && (word >> 24) == 2; word += 4)
+            written[(word >> 7) & (JIT_MAIN_RAM_WRITTEN_WORDS - 1u)] |=
+                UINT32_C(1) << ((word >> 2) & 31u);
+    }
 
-    return ((*p2 & m_end) != 0) | low;
-}
-#undef ENTRY_STRIDE
-#undef HANDLER_OFF
-
-static uint32_t *locate_10(unsigned char *t, uint32_t dir) {
-    unsigned char *map = *(unsigned char **)(t + 8);
-    if ((dir >> 25) == 0)
-        return &((bus_t *)map)->itcm_code_bits[(dir >> 6) & 0x1ff];
-
-    unsigned char *regions = *(unsigned char **)t;
-    unsigned char *e = regions + (uint64_t)(dir >> 23) * 96;
-    uint32_t *(*resolver)(void *, void *, uint32_t) =
-        *(uint32_t *(**)(void *, void *, uint32_t))(e + 80);
-    return resolver(map, e, dir);
+    return hit;
 }
 
-uint32_t jit_watch_words_hit_7(unsigned char *machine, uint32_t dir) {
-    unsigned char *t = (unsigned char *)&PT(machine)->region;
-    uint32_t end = dir + 0x1b;
-
-    uint32_t m_start = 0xFFFFFFFFu << ((dir >> 1) & 31);
-    uint32_t m_end = ~(0xFFFFFFFEu << ((end >> 1) & 31));
-
-    if ((end ^ dir) < 0x40) {
-        uint32_t *p = locate_10(t, dir);
-        if (p == 0)
-            return 0;
-        return ((m_start & m_end) & *p) != 0 ? 1 : 0;
+/* The assembly store helpers use one symbol per transfer size. */
+#define JIT_WATCH_WORDS(number)                                    \
+    int jit_watch_words_hit_##number(uint8_t *ctx, uint32_t address) \
+    {                                                              \
+        return jit_watch_words_hit(ctx, address, number);          \
     }
 
-    uint32_t low = 0;
-    uint32_t *p1 = locate_10(t, dir);
-    if (p1 != 0)
-        low = ((*p1 & m_start) != 0) ? 1 : 0;
-
-    uint32_t *p2 = locate_10(t, end);
-    if (p2 == 0)
-        return low;
-    return (((*p2 & m_end) != 0) ? 1 : 0) | low;
-}
-#define ENTRY_STRIDE    96
-#define HANDLER_OFF 80
-typedef uint32_t *(*fn_resolve)(void *, void *, uint32_t);
-
-
-static uint32_t *resolve_11(unsigned char *b, uint32_t a) {
-    unsigned char *table = (unsigned char *)rd_ptr(b + 8);
-
-    if ((a >> 25) == 0) {
-        return &((bus_t *)table)->itcm_code_bits[(a >> 6) & 0x1ff];
-    }
-
-    unsigned char *objs = (unsigned char *)rd_ptr(b);
-    unsigned char *desc = objs + (uint64_t)(a >> 23) * ENTRY_STRIDE;
-    fn_resolve m = (fn_resolve)rd_ptr(desc + HANDLER_OFF);
-    return m(table, desc, a);
-}
-
-int jit_watch_words_hit_8(unsigned char *ctx, uint32_t dir) {
-
-    unsigned char *b = (uint8_t *)&PT(ctx)->region;
-
-    uint32_t end = dir + 0x1f;
-
-    uint32_t m1 = 0xffffffffu << ((dir >> 1) & 31);
-    uint32_t m2 = (uint32_t)~(0xfffffffeu << ((end >> 1) & 31));
-
-    if ((end ^ dir) < 0x40u) {
-
-        uint32_t *p = resolve_11(b, dir);
-        if (p == NULL) return 0;
-        return ((m1 & m2) & *p) != 0;
-    }
-
-    int partial;
-    uint32_t *p1 = resolve_11(b, dir);
-    if (p1 == NULL) {
-        partial = 0;
-    } else {
-        partial = (*p1 & m1) != 0;
-    }
-
-    uint32_t *p2 = resolve_11(b, end);
-    if (p2 == NULL) return partial;
-
-    return (int)(((*p2 & m2) != 0) | (unsigned)partial);
-}
-#undef ENTRY_STRIDE
-#undef HANDLER_OFF
-
-static uint32_t *locate_12(unsigned char *t, uint32_t dir) {
-    unsigned char *map = *(unsigned char **)(t + 8);
-    if ((dir >> 25) == 0)
-        return &((bus_t *)map)->itcm_code_bits[(dir >> 6) & 0x1ff];
-
-    unsigned char *regions = *(unsigned char **)t;
-    unsigned char *e = regions + (uint64_t)(dir >> 23) * 96;
-    uint32_t *(*resolver)(void *, void *, uint32_t) =
-        *(uint32_t *(**)(void *, void *, uint32_t))(e + 80);
-    return resolver(map, e, dir);
-}
-
-int jit_watch_words_hit_9(unsigned char *machine, uint32_t dir) {
-    unsigned char *t = (unsigned char *)&PT(machine)->region;
-    uint32_t end = dir + 0x23;
-
-    uint32_t m_start = 0xFFFFFFFFu << ((dir >> 1) & 31);
-    uint32_t m_end = ~(0xFFFFFFFEu << ((end >> 1) & 31));
-
-    if ((end ^ dir) < 0x40) {
-        uint32_t *p = locate_12(t, dir);
-        if (p == 0)
-            return 0;
-        return ((m_start & m_end) & *p) != 0 ? 1 : 0;
-    }
-
-    uint32_t low = 0;
-    uint32_t *p1 = locate_12(t, dir);
-    if (p1 != 0)
-        low = ((*p1 & m_start) != 0) ? 1 : 0;
-
-    uint32_t *p2 = locate_12(t, end);
-    if (p2 == 0)
-        return (int)low;
-    return (int)((((*p2 & m_end) != 0) ? 1u : 0u) | low);
-}
-#define ENTRY_STRIDE    96
-#define HANDLER_OFF 80
-typedef uint32_t *(*fn_resolve_13)(void *, void *, uint32_t);
-
-
-static uint32_t *resolve_13(unsigned char *b, uint32_t a) {
-    unsigned char *table = (unsigned char *)rd_ptr(b + 8);
-
-    if ((a >> 25) == 0) {
-        return &((bus_t *)table)->itcm_code_bits[(a >> 6) & 0x1ff];
-    }
-
-    unsigned char *objs = (unsigned char *)rd_ptr(b);
-    unsigned char *desc = objs + (uint64_t)(a >> 23) * ENTRY_STRIDE;
-    fn_resolve_13 m = (fn_resolve_13)rd_ptr(desc + HANDLER_OFF);
-    return m(table, desc, a);
-}
-
-int jit_watch_words_hit_10(unsigned char *ctx, uint32_t dir) {
-
-    unsigned char *b = (uint8_t *)&PT(ctx)->region;
-
-    uint32_t end = dir + 0x27;
-
-    uint32_t m1 = 0xffffffffu << ((dir >> 1) & 31);
-    uint32_t m2 = (uint32_t)~(0xfffffffeu << ((end >> 1) & 31));
-
-    if ((end ^ dir) < 0x40u) {
-
-        uint32_t *p = resolve_13(b, dir);
-        if (p == NULL) return 0;
-        return ((m1 & m2) & *p) != 0;
-    }
-
-    int partial;
-    uint32_t *p1 = resolve_13(b, dir);
-    if (p1 == NULL) {
-        partial = 0;
-    } else {
-        partial = (*p1 & m1) != 0;
-    }
-
-    uint32_t *p2 = resolve_13(b, end);
-    if (p2 == NULL) return partial;
-
-    return (int)(((*p2 & m2) != 0) | (unsigned)partial);
-}
-#undef ENTRY_STRIDE
-#undef HANDLER_OFF
-#define ENTRY_STRIDE    96
-#define HANDLER_OFF 80
-typedef uint32_t *(*fn_resolve_14)(void *, void *, uint32_t);
-
-
-static uint32_t *resolve_14(unsigned char *b, uint32_t a) {
-    unsigned char *table = (unsigned char *)rd_ptr(b + 8);
-
-    if ((a >> 25) == 0) {
-        return &((bus_t *)table)->itcm_code_bits[(a >> 6) & 0x1ff];
-    }
-
-    unsigned char *objs = (unsigned char *)rd_ptr(b);
-    unsigned char *desc = objs + (uint64_t)(a >> 23) * ENTRY_STRIDE;
-    fn_resolve_14 m = (fn_resolve_14)rd_ptr(desc + HANDLER_OFF);
-    return m(table, desc, a);
-}
-
-int jit_watch_words_hit_11(unsigned char *ctx, uint32_t dir) {
-
-    unsigned char *b = (uint8_t *)&PT(ctx)->region;
-
-    uint32_t end = dir + 0x2b;
-
-    uint32_t m1 = 0xffffffffu << ((dir >> 1) & 31);
-    uint32_t m2 = (uint32_t)~(0xfffffffeu << ((end >> 1) & 31));
-
-    if ((end ^ dir) < 0x40u) {
-
-        uint32_t *p = resolve_14(b, dir);
-        if (p == NULL) return 0;
-        return ((m1 & m2) & *p) != 0;
-    }
-
-    int partial;
-    uint32_t *p1 = resolve_14(b, dir);
-    if (p1 == NULL) {
-        partial = 0;
-    } else {
-        partial = (*p1 & m1) != 0;
-    }
-
-    uint32_t *p2 = resolve_14(b, end);
-    if (p2 == NULL) return partial;
-
-    return (int)(((*p2 & m2) != 0) | (unsigned)partial);
-}
-#undef ENTRY_STRIDE
-#undef HANDLER_OFF
-
-static uint32_t *locate_15(unsigned char *t, uint32_t dir) {
-    unsigned char *map = *(unsigned char **)(t + 8);
-    if ((dir >> 25) == 0)
-        return &((bus_t *)map)->itcm_code_bits[(dir >> 6) & 0x1ff];
-
-    unsigned char *regions = *(unsigned char **)t;
-    unsigned char *e = regions + (uint64_t)(dir >> 23) * 96;
-    uint32_t *(*resolver)(void *, void *, uint32_t) =
-        *(uint32_t *(**)(void *, void *, uint32_t))(e + 80);
-    return resolver(map, e, dir);
-}
-
-uint32_t jit_watch_words_hit_12(unsigned char *machine, uint32_t dir) {
-    unsigned char *t = (unsigned char *)&PT(machine)->region;
-    uint32_t end = dir + 0x2f;
-
-    uint32_t m_start = 0xFFFFFFFFu << ((dir >> 1) & 31);
-    uint32_t m_end = ~(0xFFFFFFFEu << ((end >> 1) & 31));
-
-    if ((end ^ dir) < 0x40) {
-        uint32_t *p = locate_15(t, dir);
-        if (p == 0)
-            return 0;
-        return ((m_start & m_end) & *p) != 0 ? 1 : 0;
-    }
-
-    uint32_t low = 0;
-    uint32_t *p1 = locate_15(t, dir);
-    if (p1 != 0)
-        low = ((*p1 & m_start) != 0) ? 1 : 0;
-
-    uint32_t *p2 = locate_15(t, end);
-    if (p2 == 0)
-        return low;
-    return (((*p2 & m_end) != 0) ? 1 : 0) | low;
-}
-#define ENTRY_STRIDE   96
-#define HANDLER_OFF 80
-typedef uint32_t *(*fn_get_16)(void *, void *, uint32_t);
-
-
-static uint32_t *resolve_16(uint8_t *base, uint32_t d) {
-    if ((d >> 25) == 0) {
-        uint8_t *table = (uint8_t *)rd_ptr(base + 8);
-        return &((bus_t *)table)->itcm_code_bits[(d >> 6) & 0x1ff];
-    }
-    uint8_t *objs = (uint8_t *)rd_ptr(base);
-    uint8_t *ent = objs + (size_t)(d >> 23) * ENTRY_STRIDE;
-    fn_get_16 m = (fn_get_16)rd_ptr(ent + HANDLER_OFF);
-    return m(rd_ptr(base + 8), ent, d);
-}
-
-int jit_watch_words_hit_13(uint8_t *ctx, uint32_t dir) {
-
-    uint32_t high = dir + 0x33;
-
-    uint32_t m_low = 0xffffffffu << ((dir >> 1) & 31);
-    uint32_t m_high = ~(0xfffffffeu << ((high >> 1) & 31));
-
-    uint8_t *base = (uint8_t *)&PT(ctx)->region;
-
-    if (((high ^ dir) & 0xffffffffu) < 0x40u) {
-
-        uint32_t *p = resolve_16(base, dir);
-        if (!p) return 0;
-        return (*p & (m_low & m_high)) != 0;
-    }
-
-    int partial;
-    uint32_t *p1 = resolve_16(base, dir);
-    if (!p1) {
-        partial = 0;
-    } else {
-        partial = (*p1 & m_low) != 0;
-    }
-
-    uint32_t *p2 = resolve_16(base, high);
-    if (!p2) return partial;
-
-    return ((*p2 & m_high) != 0) | partial;
-}
-#undef ENTRY_STRIDE
-#undef HANDLER_OFF
-#define ENTRY_STRIDE    96
-#define HANDLER_OFF 80
-typedef uint32_t *(*fn_resolve_17)(void *, void *, uint32_t);
-
-
-static uint32_t *resolve_17(unsigned char *b, uint32_t a) {
-    unsigned char *table = (unsigned char *)rd_ptr(b + 8);
-
-    if ((a >> 25) == 0) {
-        return &((bus_t *)table)->itcm_code_bits[(a >> 6) & 0x1ff];
-    }
-
-    unsigned char *objs = (unsigned char *)rd_ptr(b);
-    unsigned char *desc = objs + (uint64_t)(a >> 23) * ENTRY_STRIDE;
-    fn_resolve_17 m = (fn_resolve_17)rd_ptr(desc + HANDLER_OFF);
-    return m(table, desc, a);
-}
-
-int jit_watch_words_hit_14(unsigned char *ctx, uint32_t dir) {
-
-    unsigned char *b = (uint8_t *)&PT(ctx)->region;
-
-    uint32_t end = dir + 0x37;
-
-    uint32_t m1 = 0xffffffffu << ((dir >> 1) & 31);
-    uint32_t m2 = (uint32_t)~(0xfffffffeu << ((end >> 1) & 31));
-
-    if ((end ^ dir) < 0x40u) {
-
-        uint32_t *p = resolve_17(b, dir);
-        if (p == NULL) return 0;
-        return ((m1 & m2) & *p) != 0;
-    }
-
-    int partial;
-    uint32_t *p1 = resolve_17(b, dir);
-    if (p1 == NULL) {
-        partial = 0;
-    } else {
-        partial = (*p1 & m1) != 0;
-    }
-
-    uint32_t *p2 = resolve_17(b, end);
-    if (p2 == NULL) return partial;
-
-    return (int)(((*p2 & m2) != 0) | (unsigned)partial);
-}
-#undef ENTRY_STRIDE
-#undef HANDLER_OFF
-#define ENTRY_STRIDE   96
-#define HANDLER_OFF 80
-typedef uint32_t *(*fn_get_18)(void *, void *, uint32_t);
-
-
-static uint32_t *resolve_18(uint8_t *base, uint32_t d) {
-    if ((d >> 25) == 0) {
-        uint8_t *table = (uint8_t *)rd_ptr(base + 8);
-        return &((bus_t *)table)->itcm_code_bits[(d >> 6) & 0x1ff];
-    }
-    uint8_t *objs = (uint8_t *)rd_ptr(base);
-    uint8_t *ent = objs + (size_t)(d >> 23) * ENTRY_STRIDE;
-    fn_get_18 m = (fn_get_18)rd_ptr(ent + HANDLER_OFF);
-    return m(rd_ptr(base + 8), ent, d);
-}
-
-int jit_watch_words_hit_15(uint8_t *ctx, uint32_t dir) {
-
-    uint32_t high = dir + 0x3b;
-
-    uint32_t m_low = 0xffffffffu << ((dir >> 1) & 31);
-    uint32_t m_high = ~(0xfffffffeu << ((high >> 1) & 31));
-
-    uint8_t *base = (uint8_t *)&PT(ctx)->region;
-
-    if (((high ^ dir) & 0xffffffffu) < 0x40u) {
-
-        uint32_t *p = resolve_18(base, dir);
-        if (!p) return 0;
-        return (*p & (m_low & m_high)) != 0;
-    }
-
-    int partial;
-    uint32_t *p1 = resolve_18(base, dir);
-    if (!p1) {
-        partial = 0;
-    } else {
-        partial = (*p1 & m_low) != 0;
-    }
-
-    uint32_t *p2 = resolve_18(base, high);
-    if (!p2) return partial;
-
-    return ((*p2 & m_high) != 0) | partial;
-}
-#undef ENTRY_STRIDE
-#undef HANDLER_OFF
-#define ENTRY_STRIDE    96
-#define HANDLER_OFF 80
-typedef uint32_t *(*fn_resolve_19)(void *, void *, uint32_t);
-
-
-static uint32_t *resolve_19(unsigned char *b, uint32_t a) {
-    unsigned char *table = (unsigned char *)rd_ptr(b + 8);
-
-    if ((a >> 25) == 0) {
-        return &((bus_t *)table)->itcm_code_bits[(a >> 6) & 0x1ff];
-    }
-
-    unsigned char *objs = (unsigned char *)rd_ptr(b);
-    unsigned char *desc = objs + (uint64_t)(a >> 23) * ENTRY_STRIDE;
-    fn_resolve_19 m = (fn_resolve_19)rd_ptr(desc + HANDLER_OFF);
-    return m(table, desc, a);
-}
-
-int jit_watch_words_hit_16(unsigned char *ctx, uint32_t dir) {
-
-    unsigned char *b = (uint8_t *)&PT(ctx)->region;
-
-    uint32_t end = dir + 0x3f;
-
-    uint32_t m1 = 0xffffffffu << ((dir >> 1) & 31);
-    uint32_t m2 = (uint32_t)~(0xfffffffeu << ((end >> 1) & 31));
-
-    if ((end ^ dir) < 0x40u) {
-
-        uint32_t *p = resolve_19(b, dir);
-        if (p == NULL) return 0;
-        return ((m1 & m2) & *p) != 0;
-    }
-
-    int partial;
-    uint32_t *p1 = resolve_19(b, dir);
-    if (p1 == NULL) {
-        partial = 0;
-    } else {
-        partial = (*p1 & m1) != 0;
-    }
-
-    uint32_t *p2 = resolve_19(b, end);
-    if (p2 == NULL) return partial;
-
-    return (int)(((*p2 & m2) != 0) | (unsigned)partial);
-}
-#undef ENTRY_STRIDE
-#undef HANDLER_OFF
-
-
-
-
+JIT_WATCH_WORDS(1)
+JIT_WATCH_WORDS(2)
+JIT_WATCH_WORDS(3)
+JIT_WATCH_WORDS(4)
+JIT_WATCH_WORDS(5)
+JIT_WATCH_WORDS(6)
+JIT_WATCH_WORDS(7)
+JIT_WATCH_WORDS(8)
+JIT_WATCH_WORDS(9)
+JIT_WATCH_WORDS(10)
+JIT_WATCH_WORDS(11)
+JIT_WATCH_WORDS(12)
+JIT_WATCH_WORDS(13)
+JIT_WATCH_WORDS(14)
+JIT_WATCH_WORDS(15)
+JIT_WATCH_WORDS(16)
+#undef JIT_WATCH_WORDS
 
 static uint64_t jit_cache_line_sizes[2] = { 0xffffu, 0xffffu };
 static uint64_t jit_profile_blocks;
@@ -2574,11 +2009,11 @@ void jit_profile_read(uint64_t *blocks, uint64_t *analysis_us)
         *analysis_us = __atomic_load_n(&jit_profile_analysis_us, __ATOMIC_RELAXED);
 }
 
-static void flush_cache_range(const uint8_t *first, const uint8_t *last)
+static void flush_code_ranges(const jit_code_range_t *ranges, size_t count)
 {
-    uint64_t start = (uint64_t)(uintptr_t)first;
-    uint64_t end = (uint64_t)(uintptr_t)last;
-    if (start == end) return;
+    if (!count)
+        return;
+
     uint64_t ctr;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
     uint8_t *g = (uint8_t *)jit_cache_line_sizes;
@@ -2589,14 +2024,25 @@ static void flush_cache_range(const uint8_t *first, const uint8_t *last)
     if (ld >= cd) ld = cd;
     wr64(g, li); wr64(g + 8, ld);
 
-    for (uint64_t p = start & ~(ld - 1); p < end; p += ld)
-        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    /* The region's table also contains executable slow paths. Synchronize
+     * all emitted code with one barrier sequence after branches are linked. */
+    for (size_t i = 0; i < count; i++) {
+        uintptr_t start = (uintptr_t)ranges[i].start;
+        uintptr_t end = (uintptr_t)ranges[i].end;
+        if (start < end)
+            for (uintptr_t p = start & ~(ld - 1); p < end; p += ld)
+                __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    }
     __asm__ volatile("dsb ish" ::: "memory");
-    for (uint64_t p = start & ~(li - 1); p < end; p += li)
-        __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
+    for (size_t i = 0; i < count; i++) {
+        uintptr_t start = (uintptr_t)ranges[i].start;
+        uintptr_t end = (uintptr_t)ranges[i].end;
+        if (start < end)
+            for (uintptr_t p = start & ~(li - 1); p < end; p += li)
+                __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
+    }
     __asm__ volatile("dsb ish" ::: "memory");
     __asm__ volatile("isb" ::: "memory");
-
 }
 
 void *jit_cache_lookup_or_compile(void *ctx, uint32_t dir)
@@ -2630,9 +2076,10 @@ void *jit_cache_lookup_or_compile(void *ctx, uint32_t dir)
         off = rd32(t + (size_t)(pair ? i20 : i21) * 4);
         if (off) LOOKUP_RETURN(b + off, off);
     } else {
-        uint32_t mask = ((dir & 0xff000000u) == 0x2000000u) ? 0x7fffu : 0x1fffu;
-        jit_hash_entry_t *t = ((dir & 0xff000000u) == 0x2000000u) ? ar->main_ram_blocks : ar->other_blocks;
-        ent = &t[(dir >> 2) & mask];
+        if (jit_main_ram_bank(dir) >= 0)
+            ent = &ar->main_ram_blocks[jit_main_ram_hash_index(dir)];
+        else
+            ent = &ar->other_blocks[(dir >> 2) & 0x1fffu];
         if (ent->pc == dir)     { uint32_t o_ = ent->offset; LOOKUP_RETURN(b + o_, o_); }
         off = ent->offset_2;
         if (ent->pc_2 == dir) LOOKUP_RETURN(b + off, off);
@@ -2649,9 +2096,8 @@ void *jit_cache_lookup_or_compile(void *ctx, uint32_t dir)
     }
 
     jit_region_t *region = ar->region;
-    uint8_t *v0 = region[JIT_REGION_MAIN_RAM].code, *s0 = region[JIT_REGION_MAIN_RAM].table;
-    uint8_t *v1 = region[JIT_REGION_OTHER].code,    *s1 = region[JIT_REGION_OTHER].table;
-    uint8_t *v2 = region[JIT_REGION_ITCM].code,     *s2 = region[JIT_REGION_ITCM].table;
+    jit_region_t before[JIT_REGIONS];
+    memcpy(before, region, sizeof before);
 
     ar->record_cursor = ar->records;
     ar->pending_branch_count = 0;
@@ -2704,12 +2150,15 @@ void *jit_cache_lookup_or_compile(void *ctx, uint32_t dir)
 
     jit_link_pending_branches(ctx);
 
-    flush_cache_range(v0, region[JIT_REGION_MAIN_RAM].code);
-    flush_cache_range(region[JIT_REGION_MAIN_RAM].table, s0);
-    flush_cache_range(v1, region[JIT_REGION_OTHER].code);
-    flush_cache_range(region[JIT_REGION_OTHER].table, s1);
-    flush_cache_range(v2, region[JIT_REGION_ITCM].code);
-    flush_cache_range(region[JIT_REGION_ITCM].table, s2);
+    jit_code_range_t emitted[JIT_REGIONS * 2];
+    size_t emitted_count = 0;
+    for (size_t i = 0; i < JIT_REGIONS; i++) {
+        if (before[i].code != region[i].code)
+            emitted[emitted_count++] = (jit_code_range_t){before[i].code, region[i].code};
+        if (before[i].table != region[i].table)
+            emitted[emitted_count++] = (jit_code_range_t){region[i].table, before[i].table};
+    }
+    flush_code_ranges(emitted, emitted_count);
 
     LOOKUP_RETURN(updated, noff);
 }
@@ -2842,7 +2291,7 @@ static void *jit_block_lookup_cached(void *param_1, uint32_t param_2)
     } else {
 
         if ((key & 0xff000000u) == 0x02000000u) {
-            entry = &ar->main_ram_blocks[(key >> 2) & 0x7fffu];
+            entry = &ar->main_ram_blocks[jit_main_ram_hash_index(key)];
         } else {
             entry = &ar->other_blocks[(key >> 2) & 0x1fffu];
         }
@@ -2880,7 +2329,7 @@ static void *jit_block_lookup_cached(void *param_1, uint32_t param_2)
     return NULL;
 }
 
-void *jit_block_lookup(void *param_1, uint32_t param_2)
+void *jit_block_lookup(void *param_1, uint32_t param_2, int *deferred)
 {
     unsigned char *ctx = (unsigned char *)param_1;
     uint32_t key = param_2;
@@ -2889,13 +2338,20 @@ void *jit_block_lookup(void *param_1, uint32_t param_2)
     if (cached != NULL)
         return cached;
 
+    if (jit_eager_targets_left == 0) {
+        *deferred = 1;
+        return NULL;
+    }
+    if (jit_eager_targets_left != UINT32_MAX)
+        jit_eager_targets_left--;
+
     jit_arena_t *ar = CPU(ctx)->jit_arena;
     uint64_t base = (uint64_t)(uintptr_t)ar;
     unsigned char *pbase = (unsigned char *)base;
     jit_hash_entry_t *entry = NULL;
     if (!((key >> 25) == 0 && CPU(ctx)->is_arm9 == 1)) {
         if ((key & 0xff000000u) == 0x02000000u)
-            entry = &ar->main_ram_blocks[(key >> 2) & 0x7fffu];
+            entry = &ar->main_ram_blocks[jit_main_ram_hash_index(key)];
         else
             entry = &ar->other_blocks[(key >> 2) & 0x1fffu];
     }
@@ -3019,18 +2475,63 @@ static void sweep_chain(uint8_t *c) {
     }
 }
 
+static void jit_cache_clear_dispatch(arm_t *cpu)
+{
+    memset(cpu->block_lookup, 0, sizeof cpu->block_lookup);
+    memset(cpu->partner->block_lookup, 0, sizeof cpu->partner->block_lookup);
+    memset(jit_block_lookup_secondary, 0, sizeof jit_block_lookup_secondary);
+}
+
+void jit_cache_flush_arm9_store(uint8_t *ctx, uint32_t address)
+{
+    arm_t *cpu = CPU(ctx);
+    jit_arena_t *arena = cpu->jit_arena;
+    bus_t *bus = cpu->bus;
+    jit_region_t *code = &arena->region[JIT_REGION_MAIN_RAM];
+    int bank = jit_main_ram_bank(address);
+    const uint32_t ram_mask = 2u * JIT_MAIN_RAM_BANK_BYTES - 1u;
+    uintptr_t mapped = (cpu->pagetable.page[address >> PAGETABLE_PAGE_SHIFT] << 2) + address;
+    uintptr_t main_ram = (uintptr_t)bus->region[4].read_memory;
+
+    /* Retire this bank's blocks in place. Keep the legacy flush for other
+     * mappings, shared dependencies, and reclamation of the host arena. */
+    if (bank < 0 || arena->main_ram_cross_bank_code ||
+        mapped != main_ram + (address & ram_mask) ||
+        code->table - code->code < JIT_CODE_MAIN_RAM_SIZE / 4) {
+        (void)jit_cache_flush(ctx, address);
+        return;
+    }
+
+    jit_cache_clear_dispatch(cpu);
+    size_t half = JIT_MAIN_RAM_HASH_ENTRIES / 2;
+    memset(&arena->main_ram_blocks[bank * half], 0,
+           half * sizeof arena->main_ram_blocks[0]);
+
+    size_t groups = JIT_MAIN_RAM_BANK_BYTES >> 16;
+    for (size_t i = bank * groups; i < (bank + 1) * groups; i++) {
+        uint32_t mask = bus->main_ram_page_bits[i];
+        bus->main_ram_page_bits[i] = 0;
+        if (mask)
+            clear_rows(mask, bus->main_ram_code_bits + i * 0x1000);
+    }
+
+    arm_t *other = cpu->partner;
+    if (other->jit_block && jit_main_ram_bank(other->pc) == bank) {
+        uint32_t header = rd32(other->jit_block - 12);
+        uint32_t start = rd32((uint8_t *)arena + header + 4);
+        other->pc = start;
+        uint8_t *entry = jit_cache_lookup_or_compile(other, start);
+        other->jit_block = entry + 8;
+    }
+}
+
 int32_t jit_cache_flush(uint8_t *ctx, uint32_t arg) {
 
     uint8_t *mem  = (uint8_t *)CPU(ctx)->bus;
     uint8_t *other = (uint8_t *)CPU(ctx)->partner;
     uint32_t f = arg;
 
-    ((fn_memset)sym_libc_memset)(CPU(ctx)->block_lookup, 0,
-                                  sizeof CPU(ctx)->block_lookup);
-    ((fn_memset)sym_libc_memset)(CPU(other)->block_lookup, 0,
-                                  sizeof CPU(other)->block_lookup);
-    ((fn_memset)sym_libc_memset)(jit_block_lookup_secondary, 0,
-                                  sizeof jit_block_lookup_secondary);
+    jit_cache_clear_dispatch(CPU(ctx));
 
     int short_form = 0;
     if (((f >> 24) & 0xffu) == 2) short_form = 1;
@@ -3260,6 +2761,7 @@ void jit_arena_protect_rwx(unsigned char *base) {
 
 void jit_arena_regions_init(unsigned char *arena) {
     jit_arena_t *ar = (jit_arena_t *)arena;
+    ar->main_ram_cross_bank_code = 0;
     ar->region[JIT_REGION_MAIN_RAM].code = ar->code_main_ram;
     ar->region[JIT_REGION_MAIN_RAM].table = ar->code_main_ram + sizeof ar->code_main_ram;
     ar->region[JIT_REGION_ITCM].code = ar->code_itcm;

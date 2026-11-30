@@ -163,6 +163,7 @@ void sched_scanline_event(void *machine, void *argument) {
                     && bus->dma[0].channels[k].start_mode == 3)
                     run_transfer(&bus->dma[0], &bus->dma[0].channels[k]);
             gpu_frame_open((uint8_t *)&((nds_t *)machine)->gpu);
+            jit_cache_begin_frame();
             sig = 0;
         } else if (code == 0x105) {
             *(uint8_t *)bA &= 0xfe;

@@ -9,6 +9,7 @@
 #define JIT_CODE_ITCM_SIZE 0x100000u
 #define JIT_CODE_OTHER_SIZE 0x200000u
 #define JIT_MAIN_RAM_HASH_ENTRIES 0x8000u
+#define JIT_MAIN_RAM_BANK_BYTES 0x200000u
 #define JIT_OTHER_HASH_ENTRIES 0x2000u
 #define JIT_RECORDS_SIZE 0x80000u
 #define JIT_RECORD_SIZE 40u
@@ -70,8 +71,14 @@ typedef struct jit_arena {
     uint32_t unmapped_1;
     uint8_t *record_cursor;
     uint64_t unmapped_2[2];
-    uint8_t unmapped_3[JIT_ARENA_SIZE - 0x14fa158u];
+    uint8_t main_ram_cross_bank_code;
+    uint8_t unmapped_3[JIT_ARENA_SIZE - 0x14fa159u];
 } jit_arena_t;
+
+static inline int jit_main_ram_bank(uint32_t address)
+{
+    return (address >> 24) == 2 ? (int)((address / JIT_MAIN_RAM_BANK_BYTES) & 1u) : -1;
+}
 
 #define JIT_EMITTER_SCRATCH_WORDS 0x100
 #define JIT_BLOCK_HEADER_HALFWORDS_MASK 0xfffu

@@ -13,7 +13,6 @@ extern unsigned int bus_read32(unsigned char *table, unsigned int dir);
 extern unsigned int bus_read16(unsigned char *table, unsigned int dir);
 extern uint32_t     arm_thumb_to_arm(uint32_t media, void *output);
 extern void         bus_range_mark_written(unsigned char *ctx, uint32_t dir, uint32_t size);
-extern void        *jit_block_lookup(void *ctx, uint32_t dir);
 
 /* JIT analysis reads a run of guest instructions from the bus. Most code
  * pages already have a direct page-table mapping, so avoid an out-of-line
@@ -914,6 +913,11 @@ L37210:
             ent->record_index = 0;
             d.link_count = (uint16_t)(n + 1);
 
+            /* A bank can be invalidated while its caller stays compiled. */
+            if (type == 1 && jit_main_ram_bank(w14) != jit_main_ram_bank(d.pc)) {
+                ent->flags = 4;
+                goto L37370;
+            }
             if (mode != type) {
                 if ((is_mode2 | mark) != 0) ent->flags = 4;
             }
@@ -1191,6 +1195,9 @@ L37730:
         uint32_t i;
         uint32_t shift;
 
+        if (w23b && jit_main_ram_bank(w25b) !=
+                       jit_main_ram_bank(w25b + w23b - 1u))
+            d.arena->main_ram_cross_bank_code = 1;
         bus_range_mark_written(ctx, w25b, w23b);
 
         {
@@ -1251,7 +1258,8 @@ L37730:
                         r->live_registers = 0x7fff;
                         r->live_flags = 0xf;
                     } else {
-                        void *blk = jit_block_lookup(ctx, dst);
+                        int deferred = 0;
+                        void *blk = jit_block_lookup(ctx, dst, &deferred);
                         jit_instruction_record_t *r = &x22p[irec];
                         if (blk != (void *)0) {
                             uint32_t off = rd32((unsigned char *)blk - 4);
@@ -1262,6 +1270,12 @@ L37730:
                             r->live_registers = (uint16_t)m;
                             r->live_flags = (uint8_t)(r->live_flags | (uint8_t)hdr->live_flags);
                             x20p->target_code = (uint8_t *)blk;
+                        } else if (deferred) {
+                            /* Dispatch the target if the guest takes this
+                             * branch. The target's live state is unknown. */
+                            x20p->flags |= 4;
+                            r->live_registers = 0x7fff;
+                            r->live_flags = 0xf;
                         } else {
 
                             uint32_t c = d.arena->pending_branch_count;
