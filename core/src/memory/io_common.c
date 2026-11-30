@@ -186,6 +186,12 @@ static struct {
     uint64_t reply_resets;
     uint16_t guest_aid_last;
     uint16_t guest_aid_full_last;
+    uint16_t guest_w006;
+    uint16_t guest_w030;
+    uint16_t guest_w038;
+    uint16_t guest_w080;
+    uint16_t guest_w08c;
+    uint16_t guest_w11c;
     uint64_t last_frame;
     unsigned last_channel;
     unsigned channel_changes;
@@ -247,7 +253,7 @@ static void wifi_diag_log(bus_t *bus, unsigned channel)
         (unsigned long long)wifi_diag.guest_rx_cursor_reads);
     platform->log(platform->user, NDS_LOG_INFO, message);
     snprintf(message, sizeof(message),
-        "SeedlessDS: wifi clock us=%llu enabled=%u if=%04x ie=%04x rx_cursor=%04x read_addr=%04x count=%04x rf=%u trx=%u pwr=%04x",
+        "SeedlessDS: wifi clock us=%llu enabled=%u if=%04x ie=%04x rx_cursor=%04x read_addr=%04x count=%04x rf=%u trx=%u pwr=%04x mp_host=%u w(006=%04x 030=%04x 038=%04x 080=%04x 08c=%04x 11c=%04x)",
         (unsigned long long)wifi_rd64(WIFI_HLE_US_COUNTER(bus)),
         wifi_rd16(WIFI_REG(bus, 0x0e8)) & 1u,
         wifi_rd16(WIFI_REG(bus, 0x010)), wifi_rd16(WIFI_REG(bus, 0x012)),
@@ -255,7 +261,10 @@ static void wifi_diag_log(bus_t *bus, unsigned channel)
         wifi_rd16(WIFI_REG(bus, 0x05c)),
         wifi_rd16(WIFI_REG(bus, 0x214)),
         wifi_rd16(WIFI_REG(bus, 0x034)),
-        wifi_rd16(WIFI_REG(bus, 0x03c)));
+        wifi_rd16(WIFI_REG(bus, 0x03c)),
+        wifi_hle_ext.is_mp_host,
+        wifi_diag.guest_w006, wifi_diag.guest_w030, wifi_diag.guest_w038,
+        wifi_diag.guest_w080, wifi_diag.guest_w08c, wifi_diag.guest_w11c);
     platform->log(platform->user, NDS_LOG_INFO, message);
     snprintf(message, sizeof(message),
         "SeedlessDS: wifi handshake mgmt(tx auth=%llu assoc=%llu/%llu rx auth=%llu assoc=%llu/%llu post_beacon_ext=%llu) mp(cmd=%llu/%llu reply=%llu/%llu empty=%llu unavail=%llu ack_wait=%llu timeout=%llu wait=%llu/%llu defer=%llu lack=%llu pref=%llu cmd_len=%u) exp=0x%x aid=%u assoc_aid=%u last_aid=%u/%u slots=%04x/%04x arm=%llu prom=%llu rst=%llu pending=%04x active=%u mp_client=%u cmd_cnt_wr=%llu aid_wr=%llu",
@@ -2070,6 +2079,15 @@ void wifi_mmio_write16(bus_t *bus, uint32_t off, uint16_t value)
         return;
     }
     if (off < 0x400u) {
+        switch (off) {
+        case 0x006: wifi_diag.guest_w006 = value; break;
+        case 0x030: wifi_diag.guest_w030 = value; break;
+        case 0x038: wifi_diag.guest_w038 = value; break;
+        case 0x080: wifi_diag.guest_w080 = value; break;
+        case 0x08c: wifi_diag.guest_w08c = value; break;
+        case 0x11c: wifi_diag.guest_w11c = value; break;
+        default: break;
+        }
         switch (off & 0x3ffeu) {
         case 0x000: return; /* W_ID is read only. */
         case 0x004: {
