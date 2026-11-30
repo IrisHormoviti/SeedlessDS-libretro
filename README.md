@@ -17,6 +17,8 @@ This specific fork is adapted for running on [ClamOS](https://github.com/IrisHor
 - Left stick acts as the D-pad
 - BIOS / Firmware under the system directory (same filenames as SeedlessDS)
 - Core options map DraStic / Seedless `config_bits` (frameskip, hires 3D, audio, saves, Slot-2, etc.)
+- `seedlessds_hinge()` frontend extension maps a host sleep to the emulated
+  lid, so games get their sleep behaviour and wake on the lid-open IRQ
 
 ---
 
@@ -234,7 +236,7 @@ Configure under RetroArch Quick Menu → Core Options. Options map to Seedless /
 | Video | Frameskip type/value、Safe frameskip、Hires 3D、Threaded 3D、Edge marking、Keep main on top、16-bit colour、Show FPS |
 | Audio | Sound、Latency、Volume、Host mic / audio path |
 | System | Cheats、Savestate extra、Raw `.sav`、RTC、Ignore gamecard limit、Auto-trim、Preload ROMs、Slot-2 |
-| Advanced | Compose thread count、Button profile、Lua |
+| Advanced | Compose thread count、Button profile、Fast-forward toggle/hold、Lua |
 
 Defaults：
 
@@ -244,6 +246,12 @@ Defaults：
 - **Sound** = enabled；**Audio Latency** = low
 
 If the menu still shows old defaults, use “Reset to defaults” in core options.
+
+**Fast-Forward Toggle** defaults to `L2 + R2`: press the pair once to
+fast-forward and again to return to normal. **Fast-Forward Hold** is unbound by
+default; set it to a separate combination to accelerate only while it is held.
+The DS does not use L2/R2/L3, so those buttons are free, and a local wireless
+session is never accelerated.
 
 ---
 

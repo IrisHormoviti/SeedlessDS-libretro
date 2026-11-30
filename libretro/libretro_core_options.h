@@ -472,6 +472,44 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "0"
    },
    {
+      "seedlessds_fast_forward_toggle",
+      "Fast-Forward Toggle",
+      NULL,
+      "Press this libretro button combination to toggle fast-forward. Wireless sessions are never accelerated.",
+      NULL,
+      "advanced",
+      {
+         { "none", "None" },
+         { "l2+r2", "L2 + R2" },
+         { "l2", "L2" },
+         { "r2", "R2" },
+         { "l3", "L3" },
+         { "l2+l3", "L2 + L3" },
+         { "r2+l3", "R2 + L3" },
+         { NULL, NULL },
+      },
+      "l2+r2"
+   },
+   {
+      "seedlessds_fast_forward_hold",
+      "Fast-Forward Hold",
+      NULL,
+      "Fast-forward while this libretro button combination is held. Wireless sessions are never accelerated.",
+      NULL,
+      "advanced",
+      {
+         { "none", "None" },
+         { "l2+r2", "L2 + R2" },
+         { "l2", "L2" },
+         { "r2", "R2" },
+         { "l3", "L3" },
+         { "l2+l3", "L2 + L3" },
+         { "r2+l3", "R2 + L3" },
+         { NULL, NULL },
+      },
+      "none"
+   },
+   {
       "seedlessds_lua",
       "Enable Lua Scripts",
       NULL,

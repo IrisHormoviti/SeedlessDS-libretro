@@ -3,6 +3,7 @@
     retro_*;
     seedlessds_pace_timing;
     seedlessds_wireless_active;
+    seedlessds_hinge;
   local:
     *;
 };

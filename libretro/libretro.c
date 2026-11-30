@@ -244,6 +244,14 @@ int seedlessds_wireless_active(void)
     return seedless_network_wireless_active();
 }
 
+/* Frontend extension: set the emulated lid. A frontend maps a host sleep
+ * to it, so games get their sleep behaviour and wake on the lid-open IRQ. */
+__attribute__((visibility("default")))
+void seedlessds_hinge(int closed)
+{
+    nds_hinge(FRONTEND->machine, closed);
+}
+
 static void log_fallback(enum retro_log_level level, const char *fmt, ...)
 {
     va_list ap;
@@ -361,6 +369,87 @@ static int opt_enabled(const char *key, int default_on)
     const char *v = opt_value(key, default_on ? "enabled" : "disabled");
     return strcmp(v, "enabled") == 0 || strcmp(v, "true") == 0 ||
            strcmp(v, "1") == 0;
+}
+
+/* ---- Fast-forward bindings ----
+ * Two independent libretro hotkey bindings: one holds fast-forward, the other
+ * toggles it. The DS has no L2/R2/L3, so those are free for the defaults. */
+#define FF_BIND_L2 (1u << RETRO_DEVICE_ID_JOYPAD_L2)
+#define FF_BIND_R2 (1u << RETRO_DEVICE_ID_JOYPAD_R2)
+#define FF_BIND_L3 (1u << RETRO_DEVICE_ID_JOYPAD_L3)
+
+static uint32_t g_ff_toggle_bind;
+static uint32_t g_ff_hold_bind;
+static int g_ff_toggled;
+static int g_ff_active;
+static int g_ff_combo;
+
+static uint32_t ff_binding_mask(const char *value)
+{
+    if (!value) return 0;
+    if (strcmp(value, "l2+r2") == 0) return FF_BIND_L2 | FF_BIND_R2;
+    if (strcmp(value, "l2+l3") == 0) return FF_BIND_L2 | FF_BIND_L3;
+    if (strcmp(value, "r2+l3") == 0) return FF_BIND_R2 | FF_BIND_L3;
+    if (strcmp(value, "l2") == 0) return FF_BIND_L2;
+    if (strcmp(value, "r2") == 0) return FF_BIND_R2;
+    if (strcmp(value, "l3") == 0) return FF_BIND_L3;
+    return 0;
+}
+
+static void apply_fast_forward_options(void)
+{
+    g_ff_toggle_bind = ff_binding_mask(
+        opt_value("seedlessds_fast_forward_toggle", "l2+r2"));
+    g_ff_hold_bind = ff_binding_mask(
+        opt_value("seedlessds_fast_forward_hold", "none"));
+}
+
+static int ff_binding_held(uint32_t mask)
+{
+    if (!mask) return 0;
+    while (mask) {
+        int id = (int)__builtin_ctz(mask);
+        if (!input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, id)) return 0;
+        mask &= mask - 1u;
+    }
+    return 1;
+}
+
+static void set_fast_forward(int enabled)
+{
+    struct retro_fastforwarding_override ff;
+    enabled = enabled != 0;
+    if (enabled == g_ff_active) return;
+    g_ff_active = enabled;
+    if (g_nds) nds_set_fast_forward(g_nds, enabled);
+    memset(&ff, 0, sizeof ff);
+    ff.ratio = 0.0f;
+    ff.fastforward = enabled;
+    ff.notification = enabled;
+    ff.inhibit_toggle = enabled;
+    if (environ_cb)
+        environ_cb(RETRO_ENVIRONMENT_SET_FASTFORWARDING_OVERRIDE, &ff);
+    if (log_cb)
+        log_cb(RETRO_LOG_INFO, CORE_NAME ": fast forward %s\n",
+               enabled ? "on" : "off");
+}
+
+static void service_fast_forward(void)
+{
+    int toggle_held, hold_held;
+    if (seedless_network_session_active() ||
+        (g_ff_toggle_bind == 0 && g_ff_hold_bind == 0)) {
+        g_ff_toggled = 0;
+        g_ff_combo = 1;
+        set_fast_forward(0);
+        return;
+    }
+    toggle_held = ff_binding_held(g_ff_toggle_bind);
+    hold_held = ff_binding_held(g_ff_hold_bind);
+    if (toggle_held && !g_ff_combo)
+        g_ff_toggled = !g_ff_toggled;
+    g_ff_combo = toggle_held;
+    set_fast_forward(g_ff_toggled || hold_held);
 }
 
 static void apply_network_options(void)
@@ -513,6 +602,11 @@ static void apply_core_options(int runtime)
     g_config_bits = build_config_bits();
     if (runtime && g_nds)
         nds_apply_config(g_nds, g_config_bits);
+    nds_set_fast_forward(g_nds, 0);
+    set_fast_forward(0);
+    apply_fast_forward_options();
+    g_ff_toggled = 0;
+    g_ff_combo = 0;
 }
 
 static void check_variables(void)
@@ -521,8 +615,10 @@ static void check_variables(void)
 
     if (environ_cb &&
         environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) &&
-        updated)
+        updated) {
+        apply_fast_forward_options();
         apply_core_options(1);
+    }
 }
 
 static void set_seedless_root(void)
@@ -853,6 +949,9 @@ static void present_audio(void)
     if (n == 0)
         return;
     seedless_audio_mark_consumed(n);
+    /* Fast-forward stays silent instead of queueing hours of compressed audio. */
+    if (g_ff_active)
+        return;
     if (audio_batch_cb)
         audio_batch_cb(g_audio_tmp, n);
     else if (audio_cb) {
@@ -1036,6 +1135,7 @@ void retro_run(void)
     seedless_network_pump();
 
     input_poll_cb();
+    service_fast_forward();
     memset(&input, 0, sizeof input);
     input.keys = poll_keys();
     input.keys_mask = 0;
@@ -1547,6 +1647,9 @@ void retro_unload_game(void)
     seedless_network_set_internet_enabled(0);
     close_microphone();
     seedless_mic_reset();
+    set_fast_forward(0);
+    g_ff_toggled = 0;
+    g_ff_combo = 0;
     if (!g_nds) {
         pthread_mutex_lock(&g_save_ram_mutex);
         g_save_ram_data = NULL;

@@ -139,6 +139,19 @@ void nds_set_pacer_rate(nds_t *nds, double hz)
     pacer_set_base_step(step);
 }
 
+void nds_set_fast_forward(nds_t *nds, int enabled)
+{
+    if (nds == NULL)
+        nds = FRONTEND->machine;
+    if (nds == NULL)
+        return;
+
+    /* The pacer treats a one-tick step as "no wait" and raises the manual
+     * frameskip cap, which is the core's own fast-forward path. */
+    nds->config.fast_forward = enabled ? 1u : 0u;
+    nds->config.fast_forward_speed = enabled ? 1u : 0u;
+}
+
 void nds_set_firmware_user(nds_t *nds, const uint16_t *nickname, size_t units,
                            uint32_t packed)
 {
