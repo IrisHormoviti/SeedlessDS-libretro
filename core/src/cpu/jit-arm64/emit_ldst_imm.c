@@ -7,6 +7,8 @@
 #include "templates.h"
 #include "jit_hooks.h"
 #include "mem_access.h"
+#include "seedlessds/platform.h"
+#include <stdio.h>
 
 static inline double tpl_f64(uint64_t v) { double d; memcpy(&d, &v, 8); return d; }
 #define CPU(p) ((arm_t *)(p))
@@ -30,6 +32,22 @@ static void emit_undefined_instruction_trap(jit_emitter_t *machine)
     const struct cp15 *x21 = ctx->cp15;
     const char *x25     = jit_bank_select_hook;
     unsigned char *x8b;
+
+    /* A guest UND at an ARM9 BIOS vector turns an interrupt into an apparent
+     * hard freeze. Log the decoded source instruction while compiling it so
+     * we can distinguish an unsupported BIOS opcode from a bad IRQ/FIFO
+     * delivery path. Keep this narrowly scoped to the high BIOS mapping. */
+    if (machine->is_arm9 && machine->pc >= 0xffff0000u &&
+        machine->record) {
+        const nds_platform_t *platform = nds_platform_default();
+        char message[128];
+        if (platform && platform->log) {
+            snprintf(message, sizeof(message),
+                     "SeedlessDS: JIT BIOS UND pc=%08x word=%08x thumb=%u",
+                     machine->pc, machine->record->word, machine->thumb);
+            platform->log(platform->user, NDS_LOG_INFO, message);
+        }
+    }
 
     wr32(x8, mold);
     wr32(x8 + 4, ldst_branch_rel(UINT32_C(0x94000000), x25, x8 + 4));

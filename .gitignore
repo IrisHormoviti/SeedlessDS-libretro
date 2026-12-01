@@ -17,6 +17,7 @@
 *.dll
 compile_commands.json
 core/third_party/downloads/
+/refs
 
 /RENDERER-HANDOFF.md
 /logs/

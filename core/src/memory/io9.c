@@ -2,6 +2,7 @@
 #include "hires_runtime.h"
 #include "blob_symbols.h"
 #include "memory/io9.h"
+#include "memory/wm_hle.h"
 #include "math_unit.h"
 #include "cpu/arm.h"
 #include "ipc.h"
@@ -1139,6 +1140,9 @@ void io9_write32(void *param_1, uint32_t param_2, uint64_t param_3)
             case 0x188: {
                 int8_t sb = (int8_t)cnt9[1];
                 if (sb >= 0) {
+                    return;
+                }
+                if (wm_hle_handle_pxi_send(bus, w20)) {
                     return;
                 }
                 uint8_t flagbyte = bus->ipc_fifo[1].flags;

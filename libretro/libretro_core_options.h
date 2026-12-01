@@ -88,6 +88,41 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "adaptive"
    },
    {
+      "seedlessds_pxi_wm_hle",
+      "High-Level Wireless (PXI WM HLE)",
+      NULL,
+      "Bypass low-level RF slot timing via NitroSDK PXI WM HLE with adaptive DataSharing buffering to eliminate high-latency stutter and desyncs. Auto enables this for Mario Kart DS only.",
+      NULL,
+      "wireless",
+      {
+         { "auto", "Auto (MKDS only)" },
+         { "enabled", "Enabled (All games)" },
+         { "disabled", "Disabled (Low-level 802.11 HLE)" },
+         { NULL, NULL },
+      },
+      "auto"
+   },
+   {
+      "seedlessds_pxi_wm_delay_frames",
+      "High-Level Wireless DataSharing Delay Frames",
+      NULL,
+      "Target Port 12 DataSharing buffer depth in frames (16.7ms each). Auto measures RTT and adds jitter headroom; increase on high-latency or jittery Wi-Fi to reduce stutters.",
+      NULL,
+      "wireless",
+      {
+         { "auto", "Auto (RTT + jitter headroom)" },
+         { "2", "2 frames (min / LAN)" },
+         { "3", "3 frames (~50ms)" },
+         { "4", "4 frames (~67ms)" },
+         { "5", "5 frames (~83ms)" },
+         { "6", "6 frames (~100ms)" },
+         { "7", "7 frames (~117ms)" },
+         { "8", "8 frames (~133ms)" },
+         { NULL, NULL },
+      },
+      "auto"
+   },
+   {
       "seedlessds_internet",
       "Internet Access Point",
       NULL,

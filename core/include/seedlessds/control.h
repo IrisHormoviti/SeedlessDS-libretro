@@ -38,6 +38,8 @@ void nds_control_end(void);
 void nds_control_set_unpaced(int enabled);
 int nds_control_is_unpaced(void);
 void wifi_hle_set_experiments(unsigned mask);
+void wm_hle_set_mode(int mode);
+void wm_hle_set_delay_frames(int frames);
 void nds_control_status(nds_control_status_t *out);
 void nds_control_frame_boundary(void);
 int nds_control_pause_requested(void);

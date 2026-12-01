@@ -7,14 +7,18 @@ cd "$ROOT"
 echo "=== 1. Compiling and running Direct LAN, Real Wi-Fi HLE & MP timing unit tests ==="
 TEST_BIN=$(mktemp /tmp/test_direct_lan.XXXXXX)
 HLE_TEST_BIN=$(mktemp /tmp/test_wifi_hle.XXXXXX)
+WM_HLE_TEST_BIN=$(mktemp /tmp/test_wm_hle.XXXXXX)
 MP_TEST_BIN=$(mktemp /tmp/test_mp_timing.XXXXXX)
-trap 'rm -f "$TEST_BIN" "$HLE_TEST_BIN" "$MP_TEST_BIN"' EXIT
+trap 'rm -f "$TEST_BIN" "$HLE_TEST_BIN" "$WM_HLE_TEST_BIN" "$MP_TEST_BIN"' EXIT
 gcc -Wall -Wextra -O2 -pthread -Ideps -Ilibretro \
     tests/test_direct_lan.c libretro/direct_lan.c -o "$TEST_BIN"
 "$TEST_BIN"
 gcc -Wall -Wextra -O2 -fno-strict-aliasing -Icore/include -Icore/src -Ideps \
     tests/test_wifi_hle.c core/src/memory/io_common.c -o "$HLE_TEST_BIN"
 "$HLE_TEST_BIN"
+gcc -Wall -Wextra -O2 -fno-strict-aliasing -Icore/include -Icore/src -Ideps \
+    tests/test_wm_hle.c core/src/memory/wm_hle.c core/src/ipc.c -o "$WM_HLE_TEST_BIN"
+"$WM_HLE_TEST_BIN"
 gcc -Wall -Wextra -O2 tests/test_mp_timing.c -o "$MP_TEST_BIN"
 "$MP_TEST_BIN"
 

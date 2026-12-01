@@ -15,7 +15,9 @@ ANDROID_BUILD_DIR=${ANDROID_BUILD_DIR:-"$ROOT/build-android"}
 if [[ ! -d "$ANDROID_BUILD_DIR" && -d "$ROOT/build-android-current" ]]; then
     ANDROID_BUILD_DIR="$ROOT/build-android-current"
 fi
-ANDROID_BUILD_CORE=${ANDROID_BUILD_CORE:-skip}
+ANDROID_BUILD_CORE=${ANDROID_BUILD_CORE:-build}
+CLAMOS_BUILD_CORE=${CLAMOS_BUILD_CORE:-build}
+CLAMOS_BUILD_FRONTEND=${CLAMOS_BUILD_FRONTEND:-skip}
 
 usage() {
     cat <<'EOF'
@@ -34,7 +36,7 @@ ROM shortcuts:
   meteos         Meteos (USA).nds
 
 Options:
-  --build        Rebuild the Android core before deploying
+  --build        Build both cores and force a ClamOS frontend rebuild
   -h, --help     Show this help
 EOF
 }
@@ -44,6 +46,8 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --build)
             ANDROID_BUILD_CORE=build
+            CLAMOS_BUILD_CORE=build
+            CLAMOS_BUILD_FRONTEND=force
             shift
             ;;
         -h|--help)
@@ -90,6 +94,8 @@ fi
 
 export ANDROID_BUILD_DIR
 export ANDROID_BUILD_CORE
+export CLAMOS_BUILD_CORE
+export CLAMOS_BUILD_FRONTEND
 export ANDROID_ROM="/storage/emulated/0/roms/nds/$SELECTED_ROM"
 export CLAMOS_ROM="/home/$SELECTED_ROM"
 

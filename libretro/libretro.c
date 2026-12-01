@@ -476,6 +476,22 @@ static void apply_network_options(void)
     seedless_network_set_transport(link);
     seedless_network_set_sync_mode(mode);
     seedless_network_set_internet_enabled(opt_enabled("seedlessds_internet", 0));
+
+    {
+        const char *pxi_wm = opt_value("seedlessds_pxi_wm_hle", "auto");
+        int wm_mode = 0; /* auto */
+        if (strcmp(pxi_wm, "enabled") == 0)
+            wm_mode = 1;
+        else if (strcmp(pxi_wm, "disabled") == 0)
+            wm_mode = 2;
+        wm_hle_set_mode(wm_mode);
+
+        const char *delay_str = opt_value("seedlessds_pxi_wm_delay_frames", "auto");
+        int delay_frames = 0;
+        if (strcmp(delay_str, "auto") != 0)
+            delay_frames = atoi(delay_str);
+        wm_hle_set_delay_frames(delay_frames);
+    }
 }
 
 static unsigned opt_unsigned(const char *key, unsigned fallback)

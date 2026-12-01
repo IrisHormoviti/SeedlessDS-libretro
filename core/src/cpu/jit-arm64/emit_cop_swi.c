@@ -7,6 +7,8 @@
 #include "templates.h"
 #include "jit_hooks.h"
 #include "mem_access.h"
+#include "seedlessds/platform.h"
+#include <stdio.h>
 
 static inline double tpl_f64(uint64_t v) { double d; memcpy(&d, &v, 8); return d; }
 #define CPU(p) ((arm_t *)(p))
@@ -134,6 +136,20 @@ static unsigned char *emit_undefined_instruction_trap(jit_emitter_t *machine, un
 {
     unsigned char *c0 = machine->code;
     uint32_t w2 = machine->pc;
+
+    /* Match the ARM single-transfer decoder diagnostic: a false UND in the
+     * BIOS IRQ dispatcher otherwise looks exactly like a hung FIFO interrupt. */
+    if (machine->is_arm9 && machine->pc >= 0xffff0000u &&
+        machine->record) {
+        const nds_platform_t *platform = nds_platform_default();
+        char message[128];
+        if (platform && platform->log) {
+            snprintf(message, sizeof(message),
+                     "SeedlessDS: JIT BIOS UND pc=%08x word=%08x thumb=%u",
+                     machine->pc, machine->record->word, machine->thumb);
+            platform->log(platform->user, NDS_LOG_INFO, message);
+        }
+    }
 
     {
         uint64_t x25 = (uint64_t)(uintptr_t)jit_bank_select_hook;

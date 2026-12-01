@@ -11,6 +11,7 @@
 #include "rtc.h"
 #include "core/nds_state.h"
 #include "core/nds_start.h"
+#include "memory/wm_hle.h"
 #include "frontend/frontend.h"
 #include "frontend/script/script_state.h"
 
@@ -177,6 +178,7 @@ void nds_machine_reset(unsigned char *machine) {
     cart_backup_reset_zone_defaults(e);
     spi_reset(&((nds_t *)machine)->spi);
     wifi_hle_reset(&((nds_t *)machine)->bus);
+    wm_hle_reset(&((nds_t *)machine)->bus);
 
     spu_t *f = &((nds_t *)machine)->spu;
     spu_reset_slots_and_load_config(f);

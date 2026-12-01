@@ -859,11 +859,16 @@ static int wireless_send(void *user, nds_wireless_tx_kind_t kind,
     direct_ready = !using_melonds() && use_direct();
     if (direct_ready) {
         network_diag.tx_enqueued++;
-        network_diag.tx_sent++;
         pthread_mutex_unlock(&queue_mutex);
-        (void)seedless_direct_lan_send((uint8_t)kind, aid, timestamp,
-                                       data, length);
-        return (int)length;
+        int sent = seedless_direct_lan_send((uint8_t)kind, aid, timestamp,
+                                            data, length);
+        if (sent > 0) {
+            pthread_mutex_lock(&queue_mutex);
+            network_diag.tx_sent++;
+            pthread_mutex_unlock(&queue_mutex);
+            return (int)length;
+        }
+        return sent;
     }
     if (tx_count == WIFI_PACKET_QUEUE) {
         network_diag.tx_gated++;

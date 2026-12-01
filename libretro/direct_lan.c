@@ -27,6 +27,7 @@
 #define DIRECT_RECENT_MAX 8u
 #define DIRECT_RECENT_TIMEOUT_MS 60000u
 #define DIRECT_PACKET_LIMIT 8192u
+#define DIRECT_TX_QUEUE_SIZE (DIRECT_PACKET_LIMIT * 4u)
 #define DIRECT_HEADER_SIZE 36u
 
 enum {
@@ -56,6 +57,8 @@ typedef struct direct_peer {
     int hello_sent;
     uint8_t rx_buf[DIRECT_HEADER_SIZE + DIRECT_PACKET_LIMIT];
     size_t rx_len;
+    uint8_t tx_buf[DIRECT_TX_QUEUE_SIZE];
+    size_t tx_len;
 } direct_peer_t;
 
 typedef struct direct_recent {
@@ -419,6 +422,7 @@ static void close_peer_tcp_locked(direct_peer_t *peer)
     peer->connecting = 0;
     peer->hello_sent = 0;
     peer->rx_len = 0;
+    peer->tx_len = 0;
 }
 
 static void remove_peer_at_locked(unsigned index)
@@ -1011,6 +1015,33 @@ static void drain_tcp_peer(int fd)
     pthread_mutex_unlock(&state_mutex);
 }
 
+/* Socket writes run on the direct LAN worker. The emulation thread only
+ * appends complete framed messages to each peer's bounded queue. */
+static void flush_tcp_peer(int fd)
+{
+    pthread_mutex_lock(&state_mutex);
+    int idx = find_peer_by_fd_locked(fd);
+    if (idx < 0 || peers[idx].connecting || peers[idx].tx_len == 0) {
+        pthread_mutex_unlock(&state_mutex);
+        return;
+    }
+    direct_peer_t *peer = &peers[idx];
+#ifdef MSG_NOSIGNAL
+    ssize_t sent = send(fd, peer->tx_buf, peer->tx_len, MSG_NOSIGNAL);
+#else
+    ssize_t sent = send(fd, peer->tx_buf, peer->tx_len, 0);
+#endif
+    if (sent > 0) {
+        peer->tx_len -= (size_t)sent;
+        if (peer->tx_len)
+            memmove(peer->tx_buf, peer->tx_buf + sent, peer->tx_len);
+    } else if (sent < 0 && errno != EINTR && errno != EAGAIN &&
+               errno != EWOULDBLOCK) {
+        close_peer_tcp_locked(peer);
+    }
+    pthread_mutex_unlock(&state_mutex);
+}
+
 static void *direct_rx_thread_main(void *arg)
 {
     (void)arg;
@@ -1050,7 +1081,8 @@ static void *direct_rx_thread_main(void *arg)
             if (peers[i].tcp_fd < 0)
                 continue;
             fds[nfds].fd = peers[i].tcp_fd;
-            fds[nfds].events = peers[i].connecting ? POLLOUT : POLLIN;
+            fds[nfds].events = peers[i].connecting ? POLLOUT :
+                (short)(POLLIN | (peers[i].tx_len ? POLLOUT : 0));
             fds[nfds].revents = 0;
             fd_kinds[nfds++] = 3;
         }
@@ -1069,11 +1101,16 @@ static void *direct_rx_thread_main(void *arg)
                 } else if (fd_kinds[i] == 2 && (rev & POLLIN)) {
                     drain_wake_pipe(fds[i].fd);
                 } else if (fd_kinds[i] == 3) {
-                    if (fds[i].events == POLLOUT &&
-                        (rev & (POLLOUT | POLLERR | POLLHUP))) {
-                        finish_tcp_connect(fds[i].fd);
-                    } else if (rev & (POLLIN | POLLERR | POLLHUP)) {
+                    if ((rev & (POLLERR | POLLHUP)) != 0) {
                         drain_tcp_peer(fds[i].fd);
+                    } else if ((rev & POLLOUT) &&
+                               (fds[i].events & POLLIN) == 0) {
+                        finish_tcp_connect(fds[i].fd);
+                    } else {
+                        if (rev & POLLOUT)
+                            flush_tcp_peer(fds[i].fd);
+                        if (rev & POLLIN)
+                            drain_tcp_peer(fds[i].fd);
                     }
                 }
             }
@@ -1254,18 +1291,52 @@ int seedless_direct_lan_send(uint8_t kind, uint16_t aid, uint64_t timestamp,
         stats_raw_bytes += length;
         stats_wire_bytes += wire_len;
 
+        size_t frame_len = DIRECT_HEADER_SIZE + wire_len;
         for (unsigned i = 0; i < peer_count; i++) {
             direct_peer_t *peer = &peers[i];
             if (peer->tcp_fd < 0 || peer->connecting || peer->instance == 0)
                 continue;
-            if (tcp_send_all(peer->tcp_fd, packet,
-                             DIRECT_HEADER_SIZE + wire_len) < 0)
-                close_peer_tcp_locked(peer);
+            if (frame_len > DIRECT_TX_QUEUE_SIZE - peer->tx_len) {
+                sent = -1;
+                break;
+            }
         }
-        sent = 1;
+        if (sent >= 0) {
+            int need_wake = 0;
+            for (unsigned i = 0; i < peer_count; i++) {
+                direct_peer_t *peer = &peers[i];
+                if (peer->tcp_fd < 0 || peer->connecting || peer->instance == 0)
+                    continue;
+                size_t offset = 0;
+                if (peer->tx_len == 0) {
+                    int flags = MSG_DONTWAIT;
+#ifdef MSG_NOSIGNAL
+                    flags |= MSG_NOSIGNAL;
+#endif
+                    ssize_t n = send(peer->tcp_fd, packet, frame_len, flags);
+                    if (n > 0) {
+                        offset = (size_t)n;
+                    } else if (n < 0 && errno != EINTR && errno != EAGAIN &&
+                               errno != EWOULDBLOCK) {
+                        close_peer_tcp_locked(peer);
+                        continue;
+                    }
+                }
+                if (offset < frame_len) {
+                    size_t rem = frame_len - offset;
+                    memcpy(peer->tx_buf + peer->tx_len, packet + offset, rem);
+                    peer->tx_len += rem;
+                    need_wake = 1;
+                }
+                sent++;
+            }
+            if (need_wake)
+                wake_rx_thread_locked();
+            sent = 1;
+        }
     }
     pthread_mutex_unlock(&state_mutex);
-    return sent;
+    return sent < 0 ? 0 : sent;
 }
 
 void seedless_direct_lan_pump(void)
@@ -1300,8 +1371,10 @@ void seedless_direct_lan_pump(void)
     for (int i = 0; i < count; i++) {
         if (connecting[i])
             finish_tcp_connect(fds[i]);
-        else
+        else {
+            flush_tcp_peer(fds[i]);
             drain_tcp_peer(fds[i]);
+        }
     }
 
     pthread_mutex_lock(&state_mutex);

@@ -1,0 +1,948 @@
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "cart/cart.h"
+#include "core/nds_state.h"
+#include "cpu/arm.h"
+#include "ipc.h"
+#include "memory/wm_hle.h"
+#include "seedlessds/platform.h"
+
+/* --------------------------------------------------------------------------
+ * Mock Platform & Delayed Socketpair Transport
+ * -------------------------------------------------------------------------- */
+
+#define MAX_PKTS 128
+#define MAX_PKT_BYTES 2048
+
+typedef struct mock_pkt {
+    nds_wireless_tx_kind_t kind;
+    uint16_t aid;
+    uint64_t timestamp;
+    uint64_t deliver_at_ms;
+    size_t length;
+    uint8_t data[MAX_PKT_BYTES];
+} mock_pkt_t;
+
+typedef struct wire_hdr {
+    uint32_t kind;
+    uint32_t aid;
+    uint32_t length;
+    uint32_t reserved;
+    uint64_t timestamp;
+} wire_hdr_t;
+
+static struct {
+    int wire_fd;
+    uint8_t mac[6];
+    int is_host;
+    uint64_t delay_ms;
+    mock_pkt_t rx_q[MAX_PKTS];
+    unsigned rx_head;
+    unsigned rx_tail;
+} g_net;
+
+static nds_platform_t g_platform;
+
+const nds_platform_t *nds_platform_default(void) {
+    return &g_platform;
+}
+
+static uint64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000ull);
+}
+
+static int mock_get_mac(void *user, uint8_t mac[6]) {
+    (void)user;
+    memcpy(mac, g_net.mac, 6);
+    return 1;
+}
+
+static int mock_start(void *user) {
+    (void)user;
+    return 0;
+}
+
+static void mock_stop(void *user) {
+    (void)user;
+}
+
+static void mock_mp_host(void *user, int active) {
+    (void)user;
+    g_net.is_host = active;
+}
+
+static int mock_send(void *user, nds_wireless_tx_kind_t kind,
+                     const void *frame, size_t length,
+                     uint64_t timestamp, uint16_t aid) {
+    (void)user;
+    if (g_net.wire_fd < 0 || length > MAX_PKT_BYTES)
+        return -1;
+    wire_hdr_t h;
+    h.kind = (uint32_t)kind;
+    h.aid = aid;
+    h.length = (uint32_t)length;
+    h.reserved = 0;
+    h.timestamp = timestamp;
+    uint8_t buf[sizeof(h) + MAX_PKT_BYTES];
+    memcpy(buf, &h, sizeof(h));
+    if (length)
+        memcpy(buf + sizeof(h), frame, length);
+    ssize_t w = send(g_net.wire_fd, buf, sizeof(h) + length, 0);
+    return (w > 0) ? (int)length : -1;
+}
+
+static void pump_wire_to_rx_q(void) {
+    if (g_net.wire_fd < 0)
+        return;
+    for (;;) {
+        wire_hdr_t h;
+        ssize_t n = recv(g_net.wire_fd, &h, sizeof(h), MSG_DONTWAIT | MSG_PEEK);
+        if (n < (ssize_t)sizeof(h))
+            break;
+        if (h.length > MAX_PKT_BYTES)
+            break;
+        uint8_t buf[sizeof(h) + MAX_PKT_BYTES];
+        ssize_t total = recv(g_net.wire_fd, buf, sizeof(h) + h.length, MSG_DONTWAIT);
+        if (total != (ssize_t)(sizeof(h) + h.length))
+            break;
+        unsigned next = (g_net.rx_tail + 1u) % MAX_PKTS;
+        if (next == g_net.rx_head)
+            continue;
+        mock_pkt_t *p = &g_net.rx_q[g_net.rx_tail];
+        p->kind = (nds_wireless_tx_kind_t)h.kind;
+        p->aid = (uint16_t)h.aid;
+        p->timestamp = h.timestamp;
+        p->deliver_at_ms = mono_ms() + g_net.delay_ms;
+        p->length = h.length;
+        memcpy(p->data, buf + sizeof(h), h.length);
+        g_net.rx_tail = next;
+    }
+}
+
+static int mock_receive(void *user, nds_wireless_rx_kind_t kind,
+                        void *frame, size_t capacity, uint64_t *timestamp) {
+    (void)user;
+    (void)kind;
+    pump_wire_to_rx_q();
+    if (g_net.rx_head == g_net.rx_tail)
+        return 0;
+    mock_pkt_t *p = &g_net.rx_q[g_net.rx_head];
+    if (mono_ms() < p->deliver_at_ms)
+        return 0;
+    if (p->length > capacity)
+        return -1;
+    memcpy(frame, p->data, p->length);
+    if (timestamp)
+        *timestamp = p->timestamp;
+    int len = (int)p->length;
+    g_net.rx_head = (g_net.rx_head + 1u) % MAX_PKTS;
+    return len;
+}
+
+static void init_mock_platform(int fd, uint8_t mac_last, uint64_t delay_ms) {
+    memset(&g_net, 0, sizeof(g_net));
+    memset(&g_platform, 0, sizeof(g_platform));
+    g_net.wire_fd = fd;
+    g_net.delay_ms = delay_ms;
+    uint8_t mac[6] = {0x00, 0x09, 0xbf, 0xaa, 0xbb, mac_last};
+    memcpy(g_net.mac, mac, 6);
+
+    g_platform.network.wireless_get_local_mac = mock_get_mac;
+    g_platform.network.wireless_start = mock_start;
+    g_platform.network.wireless_stop = mock_stop;
+    g_platform.network.wireless_mp_host = mock_mp_host;
+    g_platform.network.wireless_send = mock_send;
+    g_platform.network.wireless_receive = mock_receive;
+}
+
+/* --------------------------------------------------------------------------
+ * Guest Bus & RAM Helpers
+ * -------------------------------------------------------------------------- */
+
+typedef struct test_env {
+    nds_t nds;
+    uint8_t main_ram[0x400000];
+    cart_t cart;
+    pagetable_t pt9;
+    pagetable_t pt7;
+} test_env_t;
+
+static void init_test_env(test_env_t *env, uint32_t game_code) {
+    memset(env, 0, sizeof(*env));
+    bus_t *bus = &env->nds.bus;
+    bus->machine = &env->nds;
+    bus->main_ram = env->main_ram;
+    bus->cart = &env->cart;
+    env->cart.game_code = game_code;
+
+    env->nds.arm9.is_arm9 = 1;
+    env->nds.arm9.io_mirror = &bus->io_mirror[0];
+    env->nds.arm7.is_arm9 = 0;
+    env->nds.arm7.io_mirror = &bus->io_mirror[1];
+    env->pt9.cpu = &env->nds.arm9;
+    env->pt7.cpu = &env->nds.arm7;
+    bus->arm9_pagetable = &env->pt9;
+    bus->arm7_pagetable = &env->pt7;
+
+    ipc_fifo_init(&bus->ipc_fifo[0], &env->nds.arm9, &bus->ipc_fifo[1]);
+    ipc_fifo_init(&bus->ipc_fifo[1], &env->nds.arm7, &bus->ipc_fifo[0]);
+    ipc_fifo_clear(&bus->ipc_fifo[0]);
+    ipc_fifo_clear(&bus->ipc_fifo[1]);
+
+    bus->io_mirror[0].ipc.ipcfifocnt = 0x8400u; /* enable + recv IRQ (bit 10) */
+    bus->io_mirror[1].ipc.ipcfifocnt = 0x8400u;
+    bus->io_mirror[0].irq.ie = 0x40000u;
+    bus->io_mirror[0].irq.ime = 1u;
+
+    wm_hle_reset(bus);
+}
+
+static void wr16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void wr32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static uint16_t rd16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint32_t pxi_word(uint8_t tag, uint32_t data) {
+    return ((uint32_t)tag & 0x1fu) | ((data & 0x03ffffffu) << 6);
+}
+
+static int pop_pxi_reply(test_env_t *env, uint8_t *tag, uint32_t *data) {
+    bus_t *bus = &env->nds.bus;
+    if (bus->ipc_fifo[0].flags & IPC_FIFO_EMPTY)
+        return 0;
+    uint32_t w = ipc_fifo_recv(&bus->ipc_fifo[0]);
+    *tag = (uint8_t)(w & 0x1fu);
+    *data = w >> 6;
+    return 1;
+}
+
+static void step_frame(test_env_t *env) {
+    env->nds.sched.scanline = 192;
+    wm_hle_tick(&env->nds.bus);
+    env->nds.sched.scanline = 193;
+    wm_hle_tick(&env->nds.bus);
+}
+
+static void send_wm_cmd(test_env_t *env, uint32_t buf_addr, uint16_t apiid,
+                        const uint32_t *args, int nargs) {
+    uint8_t *p = env->main_ram + (buf_addr & 0x3fffffu);
+    memset(p, 0, 256);
+    wr16(p, apiid);
+    for (int i = 0; i < nargs; i++)
+        wr32(p + 4 + i * 4, args[i]);
+    assert(wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(10, buf_addr)) == 1);
+}
+
+/* --------------------------------------------------------------------------
+ * Tests
+ * -------------------------------------------------------------------------- */
+
+static test_env_t *alloc_test_env(uint32_t game_code) {
+    size_t sz = (sizeof(test_env_t) + 0x3fffu) & ~(size_t)0x3fffu;
+    test_env_t *env = aligned_alloc(0x4000, sz);
+    assert(env != NULL);
+    init_test_env(env, game_code);
+    return env;
+}
+
+static void test_gating_mkds_vs_other_games(void) {
+    test_env_t *env = alloc_test_env(0x45434d41u); /* AMCE */
+
+    wm_hle_set_mode(WM_HLE_MODE_AUTO);
+    assert(wm_hle_is_active(&env->nds.bus) == 1);
+
+    env->cart.game_code = 0x50434d41u; /* AMCP */
+    assert(wm_hle_is_active(&env->nds.bus) == 1);
+
+    env->cart.game_code = 0x4a434d41u; /* AMCJ */
+    assert(wm_hle_is_active(&env->nds.bus) == 1);
+
+    env->cart.game_code = 0x4b434d41u; /* AMCK */
+    assert(wm_hle_is_active(&env->nds.bus) == 1);
+
+    env->cart.game_code = 0x45443241u; /* A2DE (NSMB) */
+    assert(wm_hle_is_active(&env->nds.bus) == 0);
+    assert(wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(15, 0x00010000u)) == 0);
+
+    env->cart.game_code = 0x4a4f3359u; /* Y3OJ (3on3) */
+    assert(wm_hle_is_active(&env->nds.bus) == 0);
+
+    env->nds.bus.cart = NULL;
+    assert(wm_hle_is_active(&env->nds.bus) == 0);
+
+    wm_hle_set_mode(WM_HLE_MODE_ENABLED);
+    assert(wm_hle_is_active(&env->nds.bus) == 1);
+
+    wm_hle_set_mode(WM_HLE_MODE_DISABLED);
+    env->nds.bus.cart = &env->cart;
+    env->cart.game_code = 0x45434d41u;
+    assert(wm_hle_is_active(&env->nds.bus) == 0);
+
+    wm_hle_set_mode(WM_HLE_MODE_AUTO);
+    free(env);
+    printf("PASS: test_gating_mkds_vs_other_games\n");
+}
+
+static void test_wvr_and_wm_lifecycle(void) {
+    init_mock_platform(-1, 0x10, 0);
+    test_env_t *env = alloc_test_env(0x50434d41u); /* AMCP */
+
+    uint8_t tag = 0;
+    uint32_t data = 0;
+
+    /* WVR_StartUpAsync */
+    assert(wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(15, 0x00010000u)) == 1);
+    assert(pop_pxi_reply(env, &tag, &data) == 1);
+    assert(tag == 15 && data == 0x00010000u);
+    assert((env->nds.bus.io_mirror[0].irq.if_pending & 0x40000u) != 0);
+    /* PXI_IsCallbackReady(PXI_FIFO_TAG_WM=10, PXI_PROC_ARM7) reads 0x027fff8c */
+    assert((rd32(env->main_ram + 0x3fff8cu) & (1u << 10)) != 0);
+
+    /* WM_Initialize */
+    uint32_t cmd_buf = 0x02100000u;
+    uint32_t status_addr = 0x02101000u;
+    uint32_t fifo7to9 = 0x02102000u;
+    uint32_t init_args[4] = {0x02100400u, status_addr, fifo7to9, 0};
+    send_wm_cmd(env, cmd_buf, 0 /* INITIALIZE */, init_args, 4);
+    assert((rd16(env->main_ram + (cmd_buf & 0x3fffffu)) & 0x8000u) != 0);
+    assert(pop_pxi_reply(env, &tag, &data) == 1);
+    assert(tag == 10 && data == fifo7to9);
+    assert(rd16(env->main_ram + (fifo7to9 & 0x3fffffu) + 0) == 0);
+    assert(rd16(env->main_ram + (fifo7to9 & 0x3fffffu) + 2) == 0);
+    assert(rd16(env->main_ram + (status_addr & 0x3fffffu) + 0x000) == 2);
+    assert(rd16(env->main_ram + (status_addr & 0x3fffffu) + 0x1F2) == 0x1041u);
+
+    /* WM_MeasureChannel (>10 commands to verify WM_API_REQUEST_ACCEPTED reuse) */
+    for (int i = 0; i < 12; i++) {
+        uint8_t *req = env->main_ram + (cmd_buf & 0x3fffffu);
+        memset(req, 0, 256);
+        wr16(req + 0, 30);
+        wr16(req + 6, 7);
+        assert(wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(10, cmd_buf)) == 1);
+        assert(rd16(req + 0) == (30u | 0x8000u));
+        assert(pop_pxi_reply(env, &tag, &data) == 1);
+        assert(rd16(env->main_ram + (fifo7to9 & 0x3fffffu) + 2) == 0);
+        assert(rd16(env->main_ram + (fifo7to9 & 0x3fffffu) + 8) == 7);
+        assert(rd16(env->main_ram + (fifo7to9 & 0x3fffffu) + 10) == 0);
+    }
+
+    /* WVR_TerminateAsync */
+    assert(wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(15, 0x00020000u)) == 1);
+    assert(pop_pxi_reply(env, &tag, &data) == 1);
+    assert(tag == 15 && data == 0x00020000u);
+    assert((rd32(env->main_ram + 0x3fff8cu) & (1u << 10)) == 0);
+
+    free(env);
+    printf("PASS: test_wvr_and_wm_lifecycle\n");
+}
+
+static void test_two_process_mkds_40ms_datasharing(void) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+
+    if (pid == 0) {
+        /* Child (Client) with 25ms one-way delay (50ms RTT) */
+        close(sv[0]);
+        init_mock_platform(sv[1], 0x22, 25);
+        test_env_t *env = alloc_test_env(0x45434d41u);
+
+        uint32_t cmd_buf = 0x02100000u;
+        uint32_t status_addr = 0x02101000u;
+        uint32_t fifo7to9 = 0x02102000u;
+        uint32_t scan_buf = 0x02103000u;
+        uint32_t recv_buf = 0x02104000u;
+        uint32_t send_buf = 0x02105000u;
+        uint32_t ds_send = 0x02106000u;
+        uint8_t *cb = env->main_ram + (fifo7to9 & 0x3fffffu);
+        uint8_t tag = 0;
+        uint32_t data = 0;
+
+        wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(15, 0x00010000u));
+        assert(pop_pxi_reply(env, &tag, &data));
+        uint32_t init_args[4] = {0x02100400u, status_addr, fifo7to9, 0};
+        send_wm_cmd(env, cmd_buf, 0, init_args, 4);
+        assert(pop_pxi_reply(env, &tag, &data));
+
+        uint8_t *sreq = env->main_ram + (cmd_buf & 0x3fffffu);
+        memset(sreq, 0, 256);
+        wr16(sreq + 0x00, 10);
+        wr16(sreq + 0x02, 7);
+        wr32(sreq + 0x04, scan_buf);
+        memset(sreq + 0x0A, 0xff, 6);
+        assert(wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(10, cmd_buf)) == 1);
+
+        int found = 0;
+        for (int f = 0; f < 100 && !found; f++) {
+            step_frame(env);
+            while (pop_pxi_reply(env, &tag, &data)) {
+                const uint8_t *rcb = env->main_ram + (data & 0x3fffffu);
+                if (tag == 10 && rd16(rcb + 0) == 10 && rd16(rcb + 8) == 5) {
+                    found = 1;
+                    break;
+                }
+            }
+            usleep(10000);
+        }
+        assert(found == 1);
+        const uint8_t *bss = env->main_ram + (scan_buf & 0x3fffffu);
+        assert(rd16(bss + 0x3C) >= 8);
+        assert(rd32(bss + 0x44) == 0x00000025u);
+        assert(rd16(bss + 0x48) == 0x1234u);
+        assert((bss[0x4B] & 1u) != 0);
+
+        uint8_t *creq = env->main_ram + (cmd_buf & 0x3fffffu);
+        memset(creq, 0, 256);
+        wr16(creq + 0x00, 12);
+        wr32(creq + 0x04, scan_buf);
+        assert(wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(10, cmd_buf)) == 1);
+
+        int connected = 0;
+        uint16_t my_aid = 0;
+        for (int f = 0; f < 100 && !connected; f++) {
+            step_frame(env);
+            while (pop_pxi_reply(env, &tag, &data)) {
+                const uint8_t *rcb = env->main_ram + (data & 0x3fffffu);
+                if (tag == 10 && rd16(rcb + 0) == 12 && rd16(rcb + 8) == 7) {
+                    assert(rd16(rcb + 2) == 0);
+                    my_aid = rd16(rcb + 10);
+                    connected = 1;
+                    break;
+                }
+            }
+            usleep(10000);
+        }
+        assert(connected == 1 && my_aid == 1);
+
+        uint8_t *mpreq = env->main_ram + (cmd_buf & 0x3fffffu);
+        memset(mpreq, 0, 256);
+        wr16(mpreq + 0x00, 14);
+        wr32(mpreq + 0x04, recv_buf);
+        wr32(mpreq + 0x08, 4096);
+        wr32(mpreq + 0x0C, send_buf);
+        wr32(mpreq + 0x10, 512);
+        wr16(mpreq + 0x1A, 1);
+        assert(wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(10, cmd_buf)) == 1);
+
+        int ds_count = 0;
+        for (int f = 0; f < 200 && ds_count < 5; f++) {
+            uint8_t *in = env->main_ram + (ds_send & 0x3fffffu);
+            memset(in, 0, 8);
+            wr16(in + 0, (uint16_t)(0x100u + f));
+            uint32_t mp_args[7] = {ds_send, 8, 1u, 12u, 3u, 0, 0};
+            send_wm_cmd(env, cmd_buf, 15, mp_args, 7);
+
+            step_frame(env);
+            while (pop_pxi_reply(env, &tag, &data)) {
+                const uint8_t *rcb = env->main_ram + (data & 0x3fffffu);
+                uint16_t api = rd16(rcb + 0);
+                uint16_t err = rd16(rcb + 2);
+                assert(err == 0);
+                if (api == 130 && rd16(rcb + 6) == 12) {
+                    assert(rd16(rcb + 0x3C) == 0); /* reason */
+                    assert(rd16(rcb + 0x3E) == 0); /* rsv */
+                    assert(rd16(rcb + 0x40) == 8); /* maxSendDataSize */
+                    assert(rd16(rcb + 0x42) == 20); /* maxRecvDataSize */
+                    uint32_t daddr = rd32(rcb + 12);
+                    uint16_t dlen = rd16(rcb + 16);
+                    assert(dlen == 20);
+                    const uint8_t *ds_payload = env->main_ram + (daddr & 0x3fffffu);
+                    assert(rd16(ds_payload + 4) == (uint16_t)(0xA000u + ds_count));
+                    ds_count++;
+                }
+            }
+            usleep(10000);
+        }
+        assert(ds_count == 5);
+        free(env);
+        close(sv[1]);
+        _exit(0);
+    }
+
+    /* Parent (Host) with 25ms one-way delay (50ms RTT) */
+    close(sv[1]);
+    init_mock_platform(sv[0], 0x11, 25);
+    test_env_t *env = alloc_test_env(0x45434d41u);
+
+    uint32_t cmd_buf = 0x02100000u;
+    uint32_t status_addr = 0x02101000u;
+    uint32_t fifo7to9 = 0x02102000u;
+    uint32_t pparam_addr = 0x02103000u;
+    uint32_t recv_buf = 0x02104000u;
+    uint32_t send_buf = 0x02105000u;
+    uint32_t ds_send = 0x02106000u;
+    uint8_t *cb = env->main_ram + (fifo7to9 & 0x3fffffu);
+    uint8_t tag = 0;
+    uint32_t data = 0;
+
+    wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(15, 0x00010000u));
+    assert(pop_pxi_reply(env, &tag, &data));
+    uint32_t init_args[4] = {0x02100400u, status_addr, fifo7to9, 0};
+    send_wm_cmd(env, cmd_buf, 0, init_args, 4);
+    assert(pop_pxi_reply(env, &tag, &data));
+
+    uint8_t *pp = env->main_ram + (pparam_addr & 0x3fffffu);
+    memset(pp, 0, 64);
+    wr32(pp + 0x08, 0x00000025u);
+    wr16(pp + 0x0C, 0x1234u);
+    wr16(pp + 0x0E, 1u);
+    wr16(pp + 0x10, 1u);
+    wr16(pp + 0x32, 7u);
+    wr16(pp + 0x34, 20u);
+    wr16(pp + 0x36, 8u);
+    uint32_t sp_args[1] = {pparam_addr};
+    send_wm_cmd(env, cmd_buf, 7, sp_args, 1);
+    assert(pop_pxi_reply(env, &tag, &data));
+
+    uint32_t startp_args[1] = {0};
+    send_wm_cmd(env, cmd_buf, 8, startp_args, 1);
+    assert(pop_pxi_reply(env, &tag, &data));
+    assert(rd16(cb + 0) == 8 && rd16(cb + 8) == 0);
+
+    int child_joined = 0;
+    for (int f = 0; f < 100 && !child_joined; f++) {
+        step_frame(env);
+        while (pop_pxi_reply(env, &tag, &data)) {
+            const uint8_t *rcb = env->main_ram + (data & 0x3fffffu);
+            if (tag == 10 && rd16(rcb + 0) == 8 && rd16(rcb + 8) == 7) {
+                assert(rd16(rcb + 16) == 1);
+                child_joined = 1;
+                break;
+            }
+        }
+        usleep(10000);
+    }
+    assert(child_joined == 1);
+
+    uint8_t *mpreq = env->main_ram + (cmd_buf & 0x3fffffu);
+    memset(mpreq, 0, 256);
+    wr16(mpreq + 0x00, 14);
+    wr32(mpreq + 0x04, recv_buf);
+    wr32(mpreq + 0x08, 4096);
+    wr32(mpreq + 0x0C, send_buf);
+    wr32(mpreq + 0x10, 512);
+    wr16(mpreq + 0x1A, 1);
+    assert(wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(10, cmd_buf)) == 1);
+    assert(pop_pxi_reply(env, &tag, &data));
+
+    for (int i = 0; i < 5; i++) {
+        uint8_t *ds = env->main_ram + (ds_send & 0x3fffffu);
+        memset(ds, 0, 20);
+        wr16(ds + 0, 0x0003u);
+        wr16(ds + 4, (uint16_t)(0xA000u + i));
+        uint32_t mp_args[7] = {ds_send, 20, 0x0002u, 12u, 3u, 0, 0};
+        send_wm_cmd(env, cmd_buf, 15, mp_args, 7);
+        step_frame(env);
+        while (pop_pxi_reply(env, &tag, &data)) {
+            const uint8_t *rcb = env->main_ram + (data & 0x3fffffu);
+            assert(rd16(rcb + 2) == 0);
+        }
+        usleep(10000);
+    }
+
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    free(env);
+    close(sv[0]);
+    printf("PASS: test_two_process_mkds_40ms_datasharing\n");
+}
+
+static void test_port12_staged_pacing_80ms_rtt(void) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+
+    if (pid == 0) {
+        /* Child with 40ms one-way delay (80ms RTT) */
+        close(sv[0]);
+        init_mock_platform(sv[1], 0x22, 40);
+        test_env_t *env = alloc_test_env(0x45434d41u);
+        uint32_t cmd_buf = 0x02100000u, status_addr = 0x02101000u;
+        uint32_t fifo7to9 = 0x02102000u, scan_buf = 0x02103000u;
+        uint8_t *cb = env->main_ram + (fifo7to9 & 0x3fffffu);
+        uint8_t tag = 0;
+        uint32_t data = 0;
+
+        wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(15, 0x00010000u));
+        pop_pxi_reply(env, &tag, &data);
+        uint32_t init_args[4] = {0x02100400u, status_addr, fifo7to9, 0};
+        send_wm_cmd(env, cmd_buf, 0, init_args, 4);
+        pop_pxi_reply(env, &tag, &data);
+
+        uint8_t *sreq = env->main_ram + (cmd_buf & 0x3fffffu);
+        memset(sreq, 0, 256);
+        wr16(sreq + 0x00, 10);
+        wr16(sreq + 0x02, 7);
+        wr32(sreq + 0x04, scan_buf);
+        memset(sreq + 0x0A, 0xff, 6);
+        wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(10, cmd_buf));
+
+        int found = 0;
+        for (int f = 0; f < 100 && !found; f++) {
+            step_frame(env);
+            while (pop_pxi_reply(env, &tag, &data)) {
+                if (tag == 10 && rd16(cb + 0) == 10 && rd16(cb + 8) == 5)
+                    found = 1;
+            }
+            usleep(10000);
+        }
+        assert(found);
+
+        uint8_t *creq = env->main_ram + (cmd_buf & 0x3fffffu);
+        memset(creq, 0, 256);
+        wr16(creq + 0x00, 12);
+        wr32(creq + 0x04, scan_buf);
+        wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(10, cmd_buf));
+
+        int connected = 0;
+        for (int f = 0; f < 100 && !connected; f++) {
+            step_frame(env);
+            while (pop_pxi_reply(env, &tag, &data)) {
+                if (tag == 10 && rd16(cb + 0) == 12 && rd16(cb + 8) == 7)
+                    connected = 1;
+            }
+            usleep(10000);
+        }
+        assert(connected);
+
+        /* Keep pumping ticks so PING/PONG completes on Parent */
+        for (int f = 0; f < 25; f++) {
+            step_frame(env);
+            while (pop_pxi_reply(env, &tag, &data)) {}
+            usleep(10000);
+        }
+
+        free(env);
+        close(sv[1]);
+        _exit(0);
+    }
+
+    close(sv[1]);
+    init_mock_platform(sv[0], 0x11, 40);
+    test_env_t *env = alloc_test_env(0x45434d41u);
+    uint32_t cmd_buf = 0x02100000u, status_addr = 0x02101000u;
+    uint32_t fifo7to9 = 0x02102000u, pparam_addr = 0x02103000u;
+    uint32_t recv_buf = 0x02104000u, send_buf = 0x02105000u, ds_send = 0x02106000u;
+    uint8_t *cb = env->main_ram + (fifo7to9 & 0x3fffffu);
+    uint8_t tag = 0;
+    uint32_t data = 0;
+
+    wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(15, 0x00010000u));
+    pop_pxi_reply(env, &tag, &data);
+    uint32_t init_args[4] = {0x02100400u, status_addr, fifo7to9, 0};
+    send_wm_cmd(env, cmd_buf, 0, init_args, 4);
+    pop_pxi_reply(env, &tag, &data);
+
+    uint8_t *pp = env->main_ram + (pparam_addr & 0x3fffffu);
+    memset(pp, 0, 64);
+    wr32(pp + 0x08, 0x00000025u);
+    wr16(pp + 0x0C, 0x1234u);
+    wr16(pp + 0x0E, 1u);
+    wr16(pp + 0x10, 1u);
+    wr16(pp + 0x32, 7u);
+    wr16(pp + 0x34, 20u);
+    wr16(pp + 0x36, 8u);
+    uint32_t sp_args[1] = {pparam_addr};
+    send_wm_cmd(env, cmd_buf, 7, sp_args, 1);
+    pop_pxi_reply(env, &tag, &data);
+
+    uint32_t startp_args[1] = {0};
+    send_wm_cmd(env, cmd_buf, 8, startp_args, 1);
+    pop_pxi_reply(env, &tag, &data);
+
+    int joined = 0;
+    for (int f = 0; f < 100 && !joined; f++) {
+        step_frame(env);
+        while (pop_pxi_reply(env, &tag, &data)) {
+            if (tag == 10 && rd16(cb + 0) == 8 && rd16(cb + 8) == 7)
+                joined = 1;
+        }
+        usleep(10000);
+    }
+    assert(joined);
+
+    /* Wait for PING/PONG to measure ~80ms RTT */
+    for (int f = 0; f < 20; f++) {
+        step_frame(env);
+        while (pop_pxi_reply(env, &tag, &data)) {}
+        usleep(10000);
+    }
+
+    uint8_t *mpreq = env->main_ram + (cmd_buf & 0x3fffffu);
+    memset(mpreq, 0, 256);
+    wr16(mpreq + 0x00, 14);
+    wr32(mpreq + 0x04, recv_buf);
+    wr32(mpreq + 0x08, 4096);
+    wr32(mpreq + 0x0C, send_buf);
+    wr32(mpreq + 0x10, 512);
+    wr16(mpreq + 0x1A, 1);
+    wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(10, cmd_buf));
+    pop_pxi_reply(env, &tag, &data);
+
+    /* Simulate WM_StartDataSharing's 2 initial doubleMode SET_MP_DATA calls */
+    uint8_t *ds = env->main_ram + (ds_send & 0x3fffffu);
+    memset(ds, 0, 20);
+    wr16(ds + 0, 0x0003u);
+    uint32_t mp_args[7] = {ds_send, 20, 0x0002u, 12u, 3u, 0, 0};
+
+    int port12_recv = 0;
+    for (int i = 0; i < 2; i++) {
+        send_wm_cmd(env, cmd_buf, 15, mp_args, 7);
+        step_frame(env);
+        for (int spin = 0; spin < 8; spin++) {
+            while (pop_pxi_reply(env, &tag, &data)) {
+                const uint8_t *rcb = env->main_ram + (data & 0x3fffffu);
+                if (rd16(rcb + 0) == 130 && rd16(rcb + 6) == 12)
+                    port12_recv++;
+            }
+            wm_hle_tick(&env->nds.bus);
+        }
+    }
+    /* Must NOT exceed NitroSDK's 2-slot ahead window even at 80ms RTT (d_extra >= 4) */
+    assert(port12_recv == 2);
+
+    /* Next 2 SET_MP_DATA calls (from WmDataSharingSendDataSet) each release 1 more */
+    for (int i = 0; i < 2; i++) {
+        send_wm_cmd(env, cmd_buf, 15, mp_args, 7);
+        step_frame(env);
+        for (int spin = 0; spin < 8; spin++) {
+            while (pop_pxi_reply(env, &tag, &data)) {
+                const uint8_t *rcb = env->main_ram + (data & 0x3fffffu);
+                if (rd16(rcb + 0) == 130 && rd16(rcb + 6) == 12)
+                    port12_recv++;
+            }
+            wm_hle_tick(&env->nds.bus);
+        }
+    }
+    assert(port12_recv == 4);
+
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    free(env);
+    close(sv[0]);
+    printf("PASS: test_port12_staged_pacing_80ms_rtt\n");
+}
+
+static void test_port12_client_rx_staging(void) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    pid_t pid = fork();
+    assert(pid >= 0);
+
+    if (pid == 0) {
+        close(sv[0]);
+        init_mock_platform(sv[1], 0x22, 0);
+        test_env_t *env = alloc_test_env(0x45434d41u);
+        uint32_t cmd_buf = 0x02100000u, status_addr = 0x02101000u;
+        uint32_t fifo7to9 = 0x02102000u, scan_buf = 0x02103000u;
+        uint32_t recv_buf = 0x02104000u, send_buf = 0x02105000u, ds_send = 0x02106000u;
+        uint8_t *cb = env->main_ram + (fifo7to9 & 0x3fffffu);
+        uint8_t tag = 0;
+        uint32_t data = 0;
+
+        wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(15, 0x00010000u));
+        pop_pxi_reply(env, &tag, &data);
+        uint32_t init_args[4] = {0x02100400u, status_addr, fifo7to9, 0};
+        send_wm_cmd(env, cmd_buf, 0, init_args, 4);
+        pop_pxi_reply(env, &tag, &data);
+
+        uint8_t *sreq = env->main_ram + (cmd_buf & 0x3fffffu);
+        memset(sreq, 0, 256);
+        wr16(sreq + 0x00, 10);
+        wr16(sreq + 0x02, 7);
+        wr32(sreq + 0x04, scan_buf);
+        memset(sreq + 0x0A, 0xff, 6);
+        wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(10, cmd_buf));
+
+        int found = 0;
+        for (int f = 0; f < 100 && !found; f++) {
+            step_frame(env);
+            while (pop_pxi_reply(env, &tag, &data)) {
+                if (tag == 10 && rd16(cb + 0) == 10 && rd16(cb + 8) == 5)
+                    found = 1;
+            }
+            usleep(1000);
+        }
+        assert(found);
+
+        uint8_t *creq = env->main_ram + (cmd_buf & 0x3fffffu);
+        memset(creq, 0, 256);
+        wr16(creq + 0x00, 12);
+        wr32(creq + 0x04, scan_buf);
+        wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(10, cmd_buf));
+
+        int connected = 0;
+        for (int f = 0; f < 100 && !connected; f++) {
+            step_frame(env);
+            while (pop_pxi_reply(env, &tag, &data)) {
+                if (tag == 10 && rd16(cb + 0) == 12 && rd16(cb + 8) == 7)
+                    connected = 1;
+            }
+            usleep(1000);
+        }
+        assert(connected);
+
+        uint8_t *mpreq = env->main_ram + (cmd_buf & 0x3fffffu);
+        memset(mpreq, 0, 256);
+        wr16(mpreq + 0x00, 14);
+        wr32(mpreq + 0x04, recv_buf);
+        wr32(mpreq + 0x08, 4096);
+        wr32(mpreq + 0x0C, send_buf);
+        wr32(mpreq + 0x10, 512);
+        wr16(mpreq + 0x1A, 1);
+        wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(10, cmd_buf));
+        pop_pxi_reply(env, &tag, &data);
+
+        /* Receive 6 Host Port 12 WMDataSets without calling SET_MP_DATA yet;
+         * Client must cap delivery at 2 so NitroSDK ds[0..3] never wraps. */
+        int port12_recv = 0;
+        for (int f = 0; f < 20; f++) {
+            step_frame(env);
+            while (pop_pxi_reply(env, &tag, &data)) {
+                const uint8_t *rcb = env->main_ram + (data & 0x3fffffu);
+                if (rd16(rcb + 0) == 130 && rd16(rcb + 6) == 12)
+                    port12_recv++;
+            }
+            usleep(2000);
+        }
+        assert(port12_recv == 2);
+
+        /* Each Client SET_MP_DATA on Port 12 releases 1 more staged WMDataSet. */
+        uint8_t *ds = env->main_ram + (ds_send & 0x3fffffu);
+        memset(ds, 0, 8);
+        uint32_t mp_args[7] = {ds_send, 8, 0x0001u, 12u, 3u, 0, 0};
+        for (int i = 0; i < 4; i++) {
+            send_wm_cmd(env, cmd_buf, 15, mp_args, 7);
+            step_frame(env);
+            for (int spin = 0; spin < 4; spin++) {
+                while (pop_pxi_reply(env, &tag, &data)) {
+                    const uint8_t *rcb = env->main_ram + (data & 0x3fffffu);
+                    if (rd16(rcb + 0) == 130 && rd16(rcb + 6) == 12)
+                        port12_recv++;
+                }
+                wm_hle_tick(&env->nds.bus);
+            }
+            assert(port12_recv == 3 + i);
+        }
+
+        free(env);
+        close(sv[1]);
+        _exit(0);
+    }
+
+    close(sv[1]);
+    init_mock_platform(sv[0], 0x11, 0);
+    test_env_t *env = alloc_test_env(0x45434d41u);
+    uint32_t cmd_buf = 0x02100000u, status_addr = 0x02101000u;
+    uint32_t fifo7to9 = 0x02102000u, pparam_addr = 0x02103000u;
+    uint32_t recv_buf = 0x02104000u, send_buf = 0x02105000u, ds_send = 0x02106000u;
+    uint8_t *cb = env->main_ram + (fifo7to9 & 0x3fffffu);
+    uint8_t tag = 0;
+    uint32_t data = 0;
+
+    wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(15, 0x00010000u));
+    pop_pxi_reply(env, &tag, &data);
+    uint32_t init_args[4] = {0x02100400u, status_addr, fifo7to9, 0};
+    send_wm_cmd(env, cmd_buf, 0, init_args, 4);
+    pop_pxi_reply(env, &tag, &data);
+
+    uint8_t *pp = env->main_ram + (pparam_addr & 0x3fffffu);
+    memset(pp, 0, 64);
+    wr32(pp + 0x08, 0x00000025u);
+    wr16(pp + 0x0C, 0x1234u);
+    wr16(pp + 0x0E, 1u);
+    wr16(pp + 0x10, 1u);
+    wr16(pp + 0x32, 7u);
+    wr16(pp + 0x34, 68u);
+    wr16(pp + 0x36, 8u);
+    uint32_t sp_args[1] = {pparam_addr};
+    send_wm_cmd(env, cmd_buf, 7, sp_args, 1);
+    pop_pxi_reply(env, &tag, &data);
+
+    uint32_t startp_args[1] = {0};
+    send_wm_cmd(env, cmd_buf, 8, startp_args, 1);
+    pop_pxi_reply(env, &tag, &data);
+
+    int joined = 0;
+    for (int f = 0; f < 100 && !joined; f++) {
+        step_frame(env);
+        while (pop_pxi_reply(env, &tag, &data)) {
+            if (tag == 10 && rd16(cb + 0) == 8 && rd16(cb + 8) == 7)
+                joined = 1;
+        }
+        usleep(1000);
+    }
+    assert(joined);
+
+    uint8_t *mpreq = env->main_ram + (cmd_buf & 0x3fffffu);
+    memset(mpreq, 0, 256);
+    wr16(mpreq + 0x00, 14);
+    wr32(mpreq + 0x04, recv_buf);
+    wr32(mpreq + 0x08, 4096);
+    wr32(mpreq + 0x0C, send_buf);
+    wr32(mpreq + 0x10, 512);
+    wr16(mpreq + 0x1A, 1);
+    wm_hle_handle_pxi_send(&env->nds.bus, pxi_word(10, cmd_buf));
+    pop_pxi_reply(env, &tag, &data);
+
+    /* Burst 6 Host Port 12 packets of 68 bytes (WMDataSet) */
+    uint8_t *ds = env->main_ram + (ds_send & 0x3fffffu);
+    memset(ds, 0xAA, 68);
+    uint32_t mp_args[7] = {ds_send, 68, 0x0002u, 12u, 3u, 0, 0};
+    for (int i = 0; i < 6; i++) {
+        send_wm_cmd(env, cmd_buf, 15, mp_args, 7);
+        step_frame(env);
+        while (pop_pxi_reply(env, &tag, &data)) {}
+    }
+
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    free(env);
+    close(sv[0]);
+    printf("PASS: test_port12_client_rx_staging\n");
+}
+
+int main(void) {
+    test_gating_mkds_vs_other_games();
+    test_wvr_and_wm_lifecycle();
+    test_two_process_mkds_40ms_datasharing();
+    test_port12_staged_pacing_80ms_rtt();
+    test_port12_client_rx_staging();
+    printf("ALL PXI WM HLE TESTS PASSED!\n");
+    return 0;
+}

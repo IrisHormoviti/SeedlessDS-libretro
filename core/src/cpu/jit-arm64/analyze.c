@@ -107,6 +107,14 @@ uint32_t *jit_block_analyze(void *ctx_v, uint32_t dir, uint32_t thumb_arg)
         void         *obj   = CPU(ctx)->pagetable.bus;
         bus_region_t *ent   = &table[dir >> BUS_REGION_SHIFT];
         fn_page f = (fn_page)ent->bitmap_lookup[0];
+        /* Main RAM's modified-code bitmap resolver is invariant across both
+         * ARM9 mirrors. The generic tables may be restored or refreshed while
+         * the JIT arena is live; never branch through a stale arena pointer. */
+        if (obj && (ent == &((bus_t *)obj)->region[4] ||
+                    ent == &((bus_t *)obj)->region[5]) &&
+            ent->read_memory == ((bus_t *)obj)->main_ram &&
+            f != (fn_page)vram_resolve_cell_ptr_coarse)
+            f = (fn_page)vram_resolve_cell_ptr_coarse;
         if (f(obj, ent, dir) == 0) {
 
             free_core(NULL);
