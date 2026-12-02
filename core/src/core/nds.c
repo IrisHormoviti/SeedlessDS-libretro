@@ -70,9 +70,14 @@ int nds_start_game(nds_start_params_t *params) {
     }
     video_out_gl_set_texture_format(mode);
 
-    if (cart_open_rom(
-            &nds_machine.cart, (char *)params->rom_path) != 0)
+    if (params->rom_data && params->rom_size >= 0x200u) {
+        if (cart_open_rom_memory(&nds_machine.cart, params->rom_data,
+                                 params->rom_size, params->rom_path) != 0)
+            return -1;
+    } else if (cart_open_rom(
+            &nds_machine.cart, (char *)params->rom_path) != 0) {
         return -1;
+    }
     jit_warm_cache_begin(G);
 
     const unsigned char *src = params->config;
@@ -87,6 +92,12 @@ int nds_start_game(nds_start_params_t *params) {
 
     video_out_gl_init_hook_noop();
     nds_machine_reset(G);
+
+    if (params->multiboot_param && params->multiboot_param_size > 0 &&
+        params->multiboot_param_size <= 0x40u) {
+        memcpy(((nds_t *)G)->bus.main_ram + 0x003ffc40u,
+               params->multiboot_param, params->multiboot_param_size);
+    }
 
     core_setjmp(((nds_t *)G)->fatal_jump);
 

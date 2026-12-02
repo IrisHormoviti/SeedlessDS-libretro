@@ -21,6 +21,7 @@
 #define WIFI_HLE_TIMER_STATE(bus) ((bus)->wifi_regs + 0x3c0u)
 #define WIFI_HLE_US_COUNTER(bus) ((bus)->wifi_regs + 0x3c8u)
 #define WIFI_HLE_US_FRACTION(bus) ((bus)->wifi_regs + 0x3d0u)
+#define WIFI_HLE_STARTUP_TIMER(bus) ((bus)->wifi_regs + 0x3d8u)
 #define WIFI_SCHED_CYCLES_PER_SEC UINT64_C(67027964)
 #define WIFI_TICK_MIN_CYCLES UINT64_C(67028)  /* 1000 us at 67.027964 MHz */
 #define WIFI_MP_FRAME_US 16715u
@@ -105,6 +106,7 @@ static struct {
     uint8_t is_mp_host;
     uint8_t mp_frame_paced;
     uint8_t trace_count;
+    uint8_t mp_child_mac[16][6];
 } wifi_hle_ext;
 
 static struct {
@@ -689,11 +691,11 @@ static void wifi_update_power_status(bus_t *bus, int power)
         state = wifi_rd16(WIFI_REG(bus, 0x03c)) | 0x0100u;
         wifi_wr16(WIFI_REG(bus, 0x03c), state);
         int32_t startup_remaining;
-        memcpy(&startup_remaining, WIFI_HLE_TIMER_STATE(bus) + 8u,
+        memcpy(&startup_remaining, WIFI_HLE_STARTUP_TIMER(bus),
                sizeof(startup_remaining));
         if (!(current & 2) && startup_remaining == 0) {
             int32_t startup_us = -2048;
-            memcpy(WIFI_HLE_TIMER_STATE(bus) + 8u, &startup_us,
+            memcpy(WIFI_HLE_STARTUP_TIMER(bus), &startup_us,
                    sizeof(startup_us));
             wifi_raise(bus, 1u << 11);
         }
@@ -702,7 +704,7 @@ static void wifi_update_power_status(bus_t *bus, int power)
         state &= (uint16_t)~0x0101u;
         state |= 0x0200u;
         wifi_wr16(WIFI_REG(bus, 0x03c), state);
-        memset(WIFI_HLE_TIMER_STATE(bus) + 8u, 0, sizeof(int32_t));
+        memset(WIFI_HLE_STARTUP_TIMER(bus), 0, sizeof(int32_t));
     }
 }
 
@@ -711,7 +713,7 @@ static void wifi_power_tick(bus_t *bus, uint64_t elapsed_cycles)
     int32_t remaining;
     uint64_t elapsed_us = elapsed_cycles * UINT64_C(1000000) /
                           WIFI_SCHED_CYCLES_PER_SEC;
-    uint8_t *timer = WIFI_HLE_TIMER_STATE(bus) + 8u;
+    uint8_t *timer = WIFI_HLE_STARTUP_TIMER(bus);
     memcpy(&remaining, timer, sizeof(remaining));
     if (remaining >= 0)
         return;
@@ -1174,6 +1176,12 @@ static void wifi_tx_slot(bus_t *bus, unsigned slot, unsigned reg, unsigned kind)
         wifi_diag.tx++;
         if (slot == 4u && (fc & 0x00fcu) == 0x0080u)
             wifi_diag.tx_beacon++;
+        if (slot != 4u && (fc & 0x00fcu) == 0x0010u && length >= 30u) {
+            uint16_t status = wifi_rd16(packet + 12u + 24u + 2u);
+            uint16_t aid = wifi_rd16(packet + 12u + 24u + 4u) & 0x000fu;
+            if (status == 0u && aid >= 1u && aid < 16u)
+                memcpy(wifi_hle_ext.mp_child_mac[aid], packet + 12u + 4u, 6u);
+        }
         if (slot != 4u && (fc & 0x00ffu) == 0x00c0u && wifi_hle_ext.is_mp_client) {
             wifi_leave_mp_client();
         }
@@ -1319,7 +1327,11 @@ static void wifi_beacon_tick(bus_t *bus, uint64_t elapsed_cycles, uint64_t elaps
             continue;
         if (wifi_rd16(WIFI_REG(bus, 0x0ea)) & 1u) {
             uint64_t us_ms = wifi_rd64(WIFI_HLE_US_COUNTER(bus)) & ~UINT64_C(0x3ff);
-            if (us_ms == wifi_hle_ext.us_compare) {
+            if (us_ms == wifi_hle_ext.us_compare ||
+                (wifi_hle_ext.block_beacon_irq14 &&
+                 wifi_hle_ext.us_compare != 0 &&
+                 us_ms >= wifi_hle_ext.us_compare &&
+                 (us_ms - wifi_hle_ext.us_compare) < UINT64_C(10000000))) {
                 wifi_hle_ext.block_beacon_irq14 = 0;
                 wifi_trigger_irq14(bus, 0);
             }
@@ -1545,6 +1557,8 @@ static void wifi_mp_collect_replies(bus_t *bus)
     int within_reply_window;
     int adaptive;
     int wait = 1;
+    int is_dlp_parent_data = 0;
+    uint16_t dlp_next_seq = 0;
 
     if (!state[1]) {
         if (net->wireless_collect_replies)
@@ -1574,9 +1588,26 @@ static void wifi_mp_collect_replies(bus_t *bus)
         net->wireless_adaptive_pacing(nds_platform_default()->user);
     if (elapsed < wifi_hle_ext.mp_command_airtime)
         return;
+    {
+        uint16_t descriptor = wifi_rd16(WIFI_REG(bus, 0x090));
+        uint16_t cmd_offset = (uint16_t)((descriptor & 0x0fffu) << 1);
+        if ((descriptor & 0x8000u) && cmd_offset <= 0x1fe0u) {
+            uint16_t cmd_len = wifi_rd16(ram + cmd_offset + 10u) & 0x3fffu;
+            if (cmd_len >= 35u && (uint32_t)cmd_offset + 12u + cmd_len <= 0x2000u) {
+                const uint8_t *mac = ram + cmd_offset + 12u;
+                if (memcmp(mac + 4, "\x03\x09\xbf\x00\x00\x00", 6) == 0 &&
+                    (mac[29] & 0x0fu) == 1u &&
+                    mac[30] == 4u) { /* WM_PORT_BT + MB_COMM_TYPE_PARENT_DATA */
+                    is_dlp_parent_data = 1;
+                    dlp_next_seq = (uint16_t)(wifi_rd16(mac + 33u) + 1u);
+                }
+            }
+        }
+    }
     unsigned exp = wifi_hle_get_experiments();
     uint32_t reply_window = 0;
-	if (adaptive && (exp & (WIFI_EXP_ADAPTIVE_4MS | WIFI_EXP_ADAPTIVE_8MS))) {
+	if (!is_dlp_parent_data && adaptive &&
+		(exp & (WIFI_EXP_ADAPTIVE_4MS | WIFI_EXP_ADAPTIVE_8MS))) {
 		reply_window = WIFI_MP_REPLY_WINDOW_US;
 		if ((exp & WIFI_EXP_ADAPTIVE_8MS) &&
 			wifi_hle_ext.mp_frame_paced &&
@@ -1594,11 +1625,12 @@ static void wifi_mp_collect_replies(bus_t *bus)
     /* During frame-paced two-player exchanges, overlap the existing radio
      * reply window with transport latency. Keep the full blocking wait at the
      * end of the window, and collect any reply already available immediately. */
-    if (within_reply_window && single_reply &&
-        (!(wifi_rd16(WIFI_REG(bus, 0x0ee)) & 1u) ||
-         wifi_hle_ext.cmd_counter >= reply_window - elapsed) &&
-        wifi_hle_ext.mp_frame_paced && wifi_mp_frame_interval(timestamp) &&
-        adaptive)
+    if (is_dlp_parent_data ||
+        (within_reply_window && single_reply &&
+         (!(wifi_rd16(WIFI_REG(bus, 0x0ee)) & 1u) ||
+          wifi_hle_ext.cmd_counter >= reply_window - elapsed) &&
+         wifi_hle_ext.mp_frame_paced && wifi_mp_frame_interval(timestamp) &&
+         adaptive))
         wait = 0;
     received = net->wireless_collect_replies ?
         net->wireless_collect_replies(nds_platform_default()->user,
@@ -1616,8 +1648,49 @@ static void wifi_mp_collect_replies(bus_t *bus)
         if (!(received & (1u << aid)))
             continue;
         length = wifi_rd16(reply + 10u);
+        if (length >= 24u)
+            memcpy(wifi_hle_ext.mp_child_mac[aid], reply + 12u + 10u, 6u);
         if (length <= 8180u)
             wifi_queue_rx(bus, reply, 12u + length, 0);
+    }
+    /* Lagless DLP: during MB_COMM_TYPE_PARENT_DATA streaming, synthesize an
+     * immediate CHILD_CONTINUE reply for any child that hasn't replied in 0ms
+     * so the host never stalls on per-block lockstep. */
+    if (is_dlp_parent_data) {
+        uint16_t synth = pending & (uint16_t)~wifi_hle_ext.mp_unavailable;
+        for (unsigned aid = 1; aid < 16; aid++) {
+            uint8_t fake_reply[12u + 34u];
+            uint8_t *fmac = fake_reply + 12u;
+            int has_mac = 0;
+            if (!(synth & (1u << aid)))
+                continue;
+            for (int b = 0; b < 6; b++)
+                has_mac |= wifi_hle_ext.mp_child_mac[aid][b];
+            memset(fake_reply, 0, sizeof(fake_reply));
+            fake_reply[8] = 0x14u;
+            fake_reply[9] = (uint8_t)wifi_transport_channel(bus);
+            wifi_wr16(fake_reply + 10u, 34u);
+            wifi_wr16(fmac + 0u, 0x0158u);
+            wifi_wr16(fmac + 2u, 0x00f0u);
+            memcpy(fmac + 4u, WIFI_REG(bus, 0x020), 6u);
+            if (has_mac) {
+                memcpy(fmac + 10u, wifi_hle_ext.mp_child_mac[aid], 6u);
+            } else {
+                memcpy(fmac + 10u, "\x02\x09\xbf\x00\x00\x00", 5u);
+                fmac[15] = (uint8_t)aid;
+            }
+            memcpy(fmac + 16u, "\x03\x09\xbf\x00\x00\x10", 6u);
+            fmac[24] = 4u;
+            fmac[25] = 0x11u; /* 0x10 | WM_PORT_BT (1) */
+            fmac[26] = 9u;    /* MB_COMM_TYPE_CHILD_CONTINUE */
+            wifi_wr16(fmac + 27u, dlp_next_seq);
+            fmac[29] = 0u;
+            memset(fmac + 30u, 0xef, 4u);
+            wifi_queue_rx(bus, fake_reply, sizeof(fake_reply), 0);
+            wifi_diag.rx_mp_reply++;
+            pending &= (uint16_t)~(1u << aid);
+        }
+        wifi_wr16(state + 28u, pending);
     }
 
     /* Return the hardware MP acknowledgement after replies arrive, or when

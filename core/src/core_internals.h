@@ -608,6 +608,7 @@ void benchmark_init(unsigned char *obj, nds_t *machine, uint32_t b, uint32_t c, 
 void benchmark_step(unsigned char *o);
 void bus_map_reset(unsigned char *machine);
 int cart_open_rom(cart_t *cart, char *path);
+int cart_open_rom_memory(cart_t *cart, const uint8_t *data, size_t size, const char *name);
 void config_unpack_word(unsigned char *obj);
 uint64_t dma_channel_run_transfer(dma_t *machine, dma_channel_t *channel);
 void gpu2d_compose_build_layer_order(gpu2d_engine_t *r);

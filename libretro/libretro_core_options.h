@@ -118,6 +118,8 @@ struct retro_core_option_v2_definition option_defs_us[] = {
          { "6", "6 frames (~100ms)" },
          { "7", "7 frames (~117ms)" },
          { "8", "8 frames (~133ms)" },
+         { "10", "10 frames (~167ms, VPN)" },
+         { "12", "12 frames (~200ms, high-latency VPN)" },
          { NULL, NULL },
       },
       "auto"

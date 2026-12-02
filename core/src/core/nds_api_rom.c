@@ -162,6 +162,10 @@ int nds_load_rom(nds_t *nds, const nds_rom_open_t *open)
     params.cache_dir = DATA_USER_DIR;
     params.save_dir = DATA_USER_DIR;
     params.rom_path = open->path;
+    params.rom_data = open->rom_data;
+    params.rom_size = open->rom_size;
+    params.multiboot_param = open->multiboot_param;
+    params.multiboot_param_size = open->multiboot_param_size;
     params.machine_slot = &g->machine;
     params.benchmark_frames = (open->benchmark_frames < 1) ? 0u : (uint32_t)open->benchmark_frames;
     params.benchmark_slot = (uint32_t)open->state_slot;

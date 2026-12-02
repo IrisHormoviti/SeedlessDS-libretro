@@ -25,12 +25,12 @@ extern int32_t seedless_nat_receive(void *ctx, uint8_t *out, size_t capacity);
  * radio on. A frontend that does not answer it keeps its own network setup;
  * ClamOS uses it to bring its access point up and down. */
 #define RETRO_ENVIRONMENT_SEEDLESS_WIRELESS_LINK (0x800000u | 0x534Cu)
-#define WIFI_PACKET_QUEUE 64u
+#define WIFI_PACKET_QUEUE 256u
 #define WIFI_WIRE_MAGIC 0x534c4453u /* "SDLS" */
 /* Emulated DS radio replies are expected immediately. Lockstep mode holds the
  * emulation thread longer at MP radio boundaries so latency-sensitive titles
  * (e.g. Mario Hoops 3-on-3) do not time out over LAN/Wi-Fi. */
-#define WIFI_MP_REPLY_WAIT_LOCKSTEP_MIN_MS 120u
+#define WIFI_MP_REPLY_WAIT_LOCKSTEP_MIN_MS 200u
 #define WIFI_MP_REPLY_WAIT_LOCKSTEP_MAX_MS 250u
 #define WIFI_MP_REPLY_WAIT_REALTIME_MS 50u
 

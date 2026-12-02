@@ -1,12 +1,17 @@
 #ifndef SEEDLESSDS_CORE_NDS_START_H
 #define SEEDLESSDS_CORE_NDS_START_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct nds_start_params {
     const char *cache_dir;
     const char *save_dir;
     const char *rom_path;
+    const uint8_t *rom_data;
+    size_t rom_size;
+    const uint8_t *multiboot_param;
+    size_t multiboot_param_size;
     struct nds **machine_slot;
     uint32_t benchmark_frames;
     uint32_t benchmark_slot;

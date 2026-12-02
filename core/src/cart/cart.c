@@ -675,6 +675,51 @@ int cart_open_rom(cart_t *cart, char *path) {
     return 0;
 }
 
+int cart_open_rom_memory(cart_t *cart, const uint8_t *data, size_t size, const char *name) {
+    char *(*copies)(char *, const char *, uint64_t) =
+        (char *(*)(char *, const char *, uint64_t))sym_libc_strncpy;
+    void *(*copy)(void *, const void *, uint64_t) =
+        (void *(*)(void *, const void *, uint64_t))sym_libc_memcpy;
+    void *(*malloc_fn)(size_t) = (void *(*)(size_t))sym_libc_malloc;
+    void (*free_fn)(void *) = (void (*)(void *))sym_libc_free;
+    void *(*memset_fn)(void *, int, size_t) = (void *(*)(void *, int, size_t))sym_libc_memset;
+    char *(*getcwd_fn)(char *, uint64_t) = (char *(*)(char *, uint64_t))sym_libc_getcwd;
+
+    if (!cart || !data || size < CART_HEADER_SIZE || size > 0x20000000u)
+        return -1;
+
+    if (cart->rom != 0)
+        nds_close_files(cart);
+
+    rom_image_t *img = (rom_image_t *)malloc_fn(sizeof(rom_image_t));
+    if (!img)
+        return -1;
+    memset_fn(img, 0, sizeof(rom_image_t));
+    uint8_t *buf = (uint8_t *)malloc_fn(size);
+    if (!buf) {
+        free_fn(img);
+        return -1;
+    }
+    copy(buf, data, size);
+    img->fd = -1;
+    img->data = buf;
+    img->size = (uint32_t)size;
+    img->secure_limit = 0x8000u;
+    img->mapped = 0;
+    cart->rom = img;
+
+    unsigned char *base = (unsigned char *)cart->machine;
+    const char *label = (name && name[0]) ? name : "DownloadPlay";
+    copies(((nds_t *)base)->rom_path, label, 1024);
+    ((nds_t *)base)->rom_path[NDS_PATH_SIZE - 1] = 0;
+    copies(((nds_t *)base)->rom_name, label, 1024);
+    ((nds_t *)base)->rom_name[NDS_PATH_SIZE - 1] = 0;
+    copy(((nds_t *)base)->rom_file_name, ((nds_t *)base)->rom_name, 1024);
+    if (getcwd_fn(((nds_t *)base)->config.working_dir, 1024) == 0)
+        return -1;
+    return 0;
+}
+
 #define COMMANDS    0xd7
 typedef long (*fn_lseek)(int, long, int);
 extern void cart_key1_apply_keycode(cart_t *obj);

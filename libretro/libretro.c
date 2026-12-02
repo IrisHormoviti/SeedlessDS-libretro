@@ -11,10 +11,13 @@
 #include <unistd.h>
 #include <errno.h>
 #include <time.h>
+#include <dirent.h>
 
 #include <libretro.h>
 #include "libretro_internal.h"
 #include "libretro_core_options.h"
+#include "dlp_ui.h"
+#include "memory/dlp_client.h"
 #include "network.h"
 #ifdef SEEDLESS_GLES_COMPUTE
 #include "compute.h"
@@ -72,6 +75,11 @@ static int g_load_finished;
 static volatile int g_emu_running;
 static volatile int g_emu_started;
 static char g_rom_path[4096];
+static int g_dlp_menu_active;
+static int g_dlp_has_boot_rom;
+static const uint8_t *g_dlp_boot_rom;
+static size_t g_dlp_boot_rom_size;
+static uint8_t g_dlp_mb_param[DLP_MBPARAM_SIZE];
 static char g_system_dir[4096];
 static char g_save_dir[4096];
 static uint64_t g_config_bits;
@@ -676,6 +684,12 @@ static void *emu_thread_main(void *arg)
 
     memset(&open, 0, sizeof open);
     open.path = g_rom_path;
+    if (g_dlp_has_boot_rom) {
+        open.rom_data = g_dlp_boot_rom;
+        open.rom_size = g_dlp_boot_rom_size;
+        open.multiboot_param = g_dlp_mb_param;
+        open.multiboot_param_size = sizeof(g_dlp_mb_param);
+    }
     open.state_slot = -1;
     open.config_bits = g_config_bits;
 
@@ -1022,7 +1036,7 @@ static void pump_microphone(void)
 
 void retro_set_environment(retro_environment_t cb)
 {
-    bool no_content = false;
+    bool no_content = true;
     struct retro_log_callback logging;
     environ_cb = cb;
 
@@ -1114,8 +1128,187 @@ void retro_set_controller_port_device(unsigned port, unsigned device)
 
 void retro_reset(void)
 {
+    if (g_dlp_menu_active) {
+        dlp_ui_reset();
+        dlp_client_start_scan();
+        return;
+    }
     if (g_nds)
         nds_reset(g_nds);
+}
+
+static void apply_firmware_user(void);
+
+static bool start_nds_session(void)
+{
+    nds_set_internal_resolution(NULL, g_scale);
+
+#if defined(SEEDLESS_JIT_PROFILE)
+    jit_profile_reset();
+#endif
+    g_nds = nds_create(&g_network_platform, 0, 0);
+    if (!g_nds) {
+        if (log_cb)
+            log_cb(RETRO_LOG_ERROR, CORE_NAME ": nds_create failed\n");
+        return false;
+    }
+
+    nds_control_set_unpaced(getenv("SEEDLESS_UNPACED") != NULL &&
+        strcmp(getenv("SEEDLESS_UNPACED"), "1") == 0);
+
+    recon_present_set_mode(RECON_PRESENT_PREDICATE | RECON_PRESENT_NO_UPLOAD);
+    seedless_audio_reset();
+    nds_apply_config(g_nds, g_config_bits);
+    {
+        const char *rate = opt_value("seedlessds_refresh_rate", "0");
+        double hz = strtod(rate, NULL);
+        if (hz > 1.0)
+            nds_set_pacer_rate(g_nds, hz);
+    }
+    apply_firmware_user();
+    g_stylus_x = (float)(SEEDLESS_SCREEN_W / 2);
+    g_stylus_y = (float)(SEEDLESS_SCREEN_H / 2);
+    g_stylus_touching = 0;
+
+#ifdef SEEDLESS_GLES_COMPUTE
+    compute_profile_reset();
+    const char *renderer = opt_value("seedlessds_renderer", "software");
+    if (!strcmp(renderer, "compute") || !strcmp(renderer, "verify"))
+        compute_start(!strcmp(renderer, "verify"));
+#endif
+    g_emu_running = 1;
+    g_emu_started = 0;
+    pthread_mutex_lock(&g_save_ram_mutex);
+    g_save_ram_data = NULL;
+    g_save_ram_size = 0;
+    g_save_ram_ready = 0;
+    g_frontend_started = 0;
+    g_load_finished = 0;
+    pthread_mutex_unlock(&g_save_ram_mutex);
+    if (pthread_create(&g_emu_thread, NULL, emu_thread_main, NULL) != 0) {
+#ifdef SEEDLESS_GLES_COMPUTE
+        compute_stop();
+#endif
+        nds_destroy(g_nds);
+        g_nds = NULL;
+        g_emu_running = 0;
+        return false;
+    }
+
+    while (g_emu_running && !g_emu_started)
+        sched_yield();
+
+    if (!wait_for_save_ram_ready()) {
+        retro_unload_game();
+        return false;
+    }
+    return g_emu_running != 0;
+}
+
+static uint64_t dlp_power_now_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000u);
+}
+
+static int dlp_read_trimmed(const char *path, char *out, size_t cap)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    size_t n = fread(out, 1, cap - 1, f);
+    fclose(f);
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r' ||
+                     out[n - 1] == ' ' || out[n - 1] == '\t'))
+        n--;
+    out[n] = '\0';
+    return n > 0;
+}
+
+/* libretro's device-power call is still experimental and ClamOS's frontend
+ * does not implement it, so fall back to the standard Linux power_supply
+ * interface. The result is cached because this runs every frame. */
+static void dlp_fill_power(dlp_ui_input_t *ui_in)
+{
+    struct retro_device_power power;
+    memset(&power, 0, sizeof power);
+    if (environ_cb &&
+        environ_cb(RETRO_ENVIRONMENT_GET_DEVICE_POWER, &power) &&
+        power.state != RETRO_POWERSTATE_UNKNOWN) {
+        ui_in->power_valid = 1;
+        ui_in->power_percent = power.percent;
+        ui_in->power_charging = power.state == RETRO_POWERSTATE_CHARGING;
+        return;
+    }
+
+    static uint64_t cached_ms;
+    static int cached_valid, cached_percent, cached_charging;
+    uint64_t now = dlp_power_now_ms();
+    if (cached_ms != 0 && now < cached_ms + 2000u) {
+        ui_in->power_valid = cached_valid;
+        ui_in->power_percent = cached_percent;
+        ui_in->power_charging = cached_charging;
+        return;
+    }
+    cached_ms = now;
+    cached_valid = 0;
+    cached_percent = -1;
+    cached_charging = 0;
+
+    DIR *dir = opendir("/sys/class/power_supply");
+    if (dir) {
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            char path[512], type[32], capacity[32], status[64], online[16];
+            if (ent->d_name[0] == '.')
+                continue;
+            snprintf(path, sizeof path, "/sys/class/power_supply/%s/type",
+                     ent->d_name);
+            if (!dlp_read_trimmed(path, type, sizeof type) ||
+                strcmp(type, "Battery") != 0)
+                continue;
+            snprintf(path, sizeof path, "/sys/class/power_supply/%s/capacity",
+                     ent->d_name);
+            if (!dlp_read_trimmed(path, capacity, sizeof capacity))
+                continue;
+            int percent = atoi(capacity);
+            if (percent < 0)
+                percent = 0;
+            if (percent > 100)
+                percent = 100;
+            int charging = 0;
+            snprintf(path, sizeof path, "/sys/class/power_supply/%s/status",
+                     ent->d_name);
+            if (dlp_read_trimmed(path, status, sizeof status) &&
+                strcmp(status, "Charging") == 0)
+                charging = 1;
+            if (!charging) {
+                snprintf(path, sizeof path, "/sys/class/power_supply/%s/online",
+                         ent->d_name);
+                if (dlp_read_trimmed(path, online, sizeof online) &&
+                    atoi(online) > 0)
+                    charging = 1;
+            }
+            cached_valid = 1;
+            cached_percent = percent;
+            cached_charging = charging;
+            break;
+        }
+        closedir(dir);
+    }
+
+    ui_in->power_valid = cached_valid;
+    ui_in->power_percent = cached_percent;
+    ui_in->power_charging = cached_charging;
+}
+
+static void dlp_ui_quit(void *user)
+{
+    (void)user;
+    if (environ_cb)
+        environ_cb(RETRO_ENVIRONMENT_SHUTDOWN, NULL);
 }
 
 void retro_run(void)
@@ -1138,6 +1331,54 @@ void retro_run(void)
     g_frontend_started = 1;
     pthread_cond_broadcast(&g_save_ram_cond);
     pthread_mutex_unlock(&g_save_ram_mutex);
+
+    if (g_dlp_menu_active) {
+        dlp_ui_input_t ui_in;
+        check_variables();
+        apply_network_options();
+        seedless_network_pump();
+
+        input_poll_cb();
+        memset(&input, 0, sizeof input);
+        input.keys = poll_keys();
+        poll_touch(&input);
+        dlp_client_tick();
+
+        if (ensure_frame_buffer(1u)) {
+            const size_t screen_pixels = SEEDLESS_SCREEN_W * SEEDLESS_SCREEN_H;
+            memset(&ui_in, 0, sizeof ui_in);
+            ui_in.buttons = input.keys;
+            ui_in.touch_down = input.touch_down;
+            ui_in.touch_x = input.touch_x;
+            ui_in.touch_y = input.touch_y;
+            ui_in.quit = dlp_ui_quit;
+            dlp_fill_power(&ui_in);
+            dlp_ui_update_and_render(&ui_in, g_frame, g_frame + screen_pixels);
+            if (g_cursor_from_stick)
+                draw_stylus_cursor(g_frame, g_stylus_touching, 1u);
+            video_cb(g_frame, SEEDLESS_SCREEN_W, SEEDLESS_FB_H,
+                     SEEDLESS_SCREEN_W * sizeof(uint32_t));
+        }
+        if (audio_batch_cb) {
+            memset(g_audio_tmp, 0, 546 * 2 * sizeof(int16_t));
+            audio_batch_cb(g_audio_tmp, 546);
+        }
+        if (dlp_client_take_boot_image(&g_dlp_boot_rom, &g_dlp_boot_rom_size,
+                                       g_dlp_mb_param)) {
+            g_dlp_has_boot_rom = 1;
+            snprintf(g_rom_path, sizeof g_rom_path, "DownloadPlay");
+            if (start_nds_session()) {
+                g_dlp_menu_active = 0;
+                if (log_cb)
+                    log_cb(RETRO_LOG_INFO, CORE_NAME ": booted Download Play (%zu bytes)\n",
+                           g_dlp_boot_rom_size);
+            } else {
+                g_dlp_has_boot_rom = 0;
+                dlp_client_start_scan();
+            }
+        }
+        return;
+    }
 
     if (!g_nds || !g_emu_running)
         return;
@@ -1546,9 +1787,6 @@ bool retro_load_game(const struct retro_game_info *info)
         {0, 0, 0, 0, NULL},
     };
 
-    if (!info || !info->path)
-        return false;
-
 #if !defined(__aarch64__) && !defined(__arm64__)
     if (log_cb)
         log_cb(RETRO_LOG_ERROR,
@@ -1568,82 +1806,42 @@ bool retro_load_game(const struct retro_game_info *info)
     seedless_network_platform_init(&g_network_platform, environ_cb);
     wifi_hle_set_experiments(seedless_network_load_experiments(g_system_dir));
 
+    if (!info || !info->path || !info->path[0]) {
+        g_rom_path[0] = '\0';
+        g_dlp_has_boot_rom = 0;
+        g_dlp_menu_active = 1;
+        g_stylus_x = (float)(SEEDLESS_SCREEN_W / 2);
+        g_stylus_y = (float)(SEEDLESS_SCREEN_H / 2);
+        g_stylus_touching = 0;
+        seedless_network_set_content(NULL);
+        dlp_ui_reset();
+        apply_firmware_user();
+        {
+            size_t nick_len = 0;
+            while (nick_len < FRONTEND_NICKNAME_CHARS &&
+                   FRONTEND->nickname[nick_len] != 0)
+                nick_len++;
+            dlp_client_init(&g_network_platform, FRONTEND->nickname, nick_len,
+                            (uint8_t)(FRONTEND->config[1] & 0x0Fu));
+        }
+        dlp_client_start_scan();
+        if (log_cb)
+            log_cb(RETRO_LOG_INFO, CORE_NAME ": launched contentless (Download Play menu)\n");
+        return true;
+    }
+
+    g_dlp_menu_active = 0;
+    g_dlp_has_boot_rom = 0;
     snprintf(g_rom_path, sizeof g_rom_path, "%s", info->path);
     seedless_network_set_content(info->path);
 
-    /* The page layout and the 3D raster size are fixed when the emulator is
-     * created, so the requested resolution has to be in place first. */
-    nds_set_internal_resolution(NULL, g_scale);
-
-#if defined(SEEDLESS_JIT_PROFILE)
-    jit_profile_reset();
-#endif
-    g_nds = nds_create(&g_network_platform, 0, 0);
-    if (!g_nds) {
-        if (log_cb)
-            log_cb(RETRO_LOG_ERROR, CORE_NAME ": nds_create failed\n");
+    if (!start_nds_session())
         return false;
-    }
-
-    nds_control_set_unpaced(getenv("SEEDLESS_UNPACED") != NULL &&
-        strcmp(getenv("SEEDLESS_UNPACED"), "1") == 0);
-
-    recon_present_set_mode(RECON_PRESENT_PREDICATE | RECON_PRESENT_NO_UPLOAD);
-    seedless_audio_reset();
-    nds_apply_config(g_nds, g_config_bits);
-    {
-        const char *rate = opt_value("seedlessds_refresh_rate", "0");
-        double hz = strtod(rate, NULL);
-        if (hz > 1.0)
-            nds_set_pacer_rate(g_nds, hz);
-    }
-    apply_firmware_user();
-    g_stylus_x = (float)(SEEDLESS_SCREEN_W / 2);
-    g_stylus_y = (float)(SEEDLESS_SCREEN_H / 2);
-    g_stylus_touching = 0;
-
-#ifdef SEEDLESS_GLES_COMPUTE
-    compute_profile_reset();
-    const char *renderer = opt_value("seedlessds_renderer", "software");
-    if (!strcmp(renderer, "compute") || !strcmp(renderer, "verify"))
-        compute_start(!strcmp(renderer, "verify"));
-#endif
-    g_emu_running = 1;
-    g_emu_started = 0;
-    pthread_mutex_lock(&g_save_ram_mutex);
-    g_save_ram_data = NULL;
-    g_save_ram_size = 0;
-    g_save_ram_ready = 0;
-    g_frontend_started = 0;
-    g_load_finished = 0;
-    pthread_mutex_unlock(&g_save_ram_mutex);
-    if (pthread_create(&g_emu_thread, NULL, emu_thread_main, NULL) != 0) {
-#ifdef SEEDLESS_GLES_COMPUTE
-        compute_stop();
-#endif
-        nds_destroy(g_nds);
-        g_nds = NULL;
-        g_emu_running = 0;
-        return false;
-    }
-
-    /* Wait until the worker has entered nds_load_rom. */
-    while (g_emu_running && !g_emu_started) {
-        sched_yield();
-    }
 
     if (log_cb)
         log_cb(RETRO_LOG_INFO, CORE_NAME ": loaded %s (%s)\n", g_rom_path,
                nds_version_string());
-
-    /* The worker publishes only after the existing save has been loaded into
-     * its backing buffer. It then waits for the frontend's first retro_run,
-     * which follows the frontend's normal SRAM import after load returns. */
-    if (!wait_for_save_ram_ready()) {
-        retro_unload_game();
-        return false;
-    }
-    return g_emu_running != 0;
+    return true;
 }
 
 bool retro_load_game_special(unsigned game_type,
@@ -1658,6 +1856,9 @@ bool retro_load_game_special(unsigned game_type,
 
 void retro_unload_game(void)
 {
+    g_dlp_menu_active = 0;
+    g_dlp_has_boot_rom = 0;
+    dlp_client_reset();
     seedless_network_set_enabled(0);
     seedless_network_set_transport(0);
     seedless_network_set_internet_enabled(0);

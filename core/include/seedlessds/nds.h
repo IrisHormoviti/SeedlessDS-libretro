@@ -40,6 +40,10 @@ typedef struct nds_frame_size {
 
 typedef struct nds_rom_open {
     const char *path;
+    const uint8_t *rom_data;
+    size_t rom_size;
+    const uint8_t *multiboot_param;
+    size_t multiboot_param_size;
     uint64_t config_bits;
     uint64_t run_limit_us;
     int state_slot;

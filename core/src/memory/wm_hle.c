@@ -259,6 +259,9 @@ static struct {
     uint16_t channel;
     uint16_t parent_max_size;
     uint16_t child_max_size;
+    uint8_t  mp_recv_buf_dirty;
+    uint16_t port_send_pending_mask;
+    uint8_t  port_send_cb[16][40];
 
     /* Scan state */
     uint8_t  scan_active;
@@ -310,6 +313,10 @@ static struct {
     uint32_t beacon_timer;
     uint32_t ping_timer;
     uint32_t rtt_ms;
+    uint32_t rtt_var_ms;
+    uint32_t port12_session_start_frame;
+    uint8_t  port12_session_stalled;
+    uint8_t  auto_backoff_frames;
     uint32_t last_port12_tx_frame;
     uint32_t last_port12_rx_frame;
     uint32_t last_stall_log_frame;
@@ -433,8 +440,8 @@ void wm_hle_set_delay_frames(int frames) {
     }
     if (frames < 2)
         frames = 2;
-    if (frames > 8)
-        frames = 8;
+    if (frames > 12)
+        frames = 12;
     g_wm_hle_delay_frames = frames;
 }
 
@@ -467,13 +474,13 @@ static void sync_guest_wm_status(bus_t *bus) {
     guest_wr16(bus, wm.status_addr + WM_STATUS_OFF_MP_PARENT_MAX, wm.parent_max_size);
     guest_wr16(bus, wm.status_addr + WM_STATUS_OFF_MP_CHILD_MAX, wm.child_max_size);
     guest_wr16(bus, wm.status_addr + WM_STATUS_OFF_MP_SEND_SIZE,
-               wm.aid == 0 ? wm.parent_max_size : wm.child_max_size);
+               wm.aid == 0 ? (uint16_t)(wm.parent_max_size + 4u) : (uint16_t)(wm.child_max_size + 2u));
     guest_wr16(bus, wm.status_addr + WM_STATUS_OFF_MP_RECV_SIZE,
-               wm.aid == 0 ? wm.child_max_size : wm.parent_max_size);
+               wm.aid == 0 ? (uint16_t)(wm.child_max_size + 2u) : (uint16_t)(wm.parent_max_size + 4u));
     guest_wr16(bus, wm.status_addr + WM_STATUS_OFF_MP_MAX_SEND,
-               wm.aid == 0 ? wm.parent_max_size : wm.child_max_size);
+               wm.aid == 0 ? (uint16_t)(wm.parent_max_size + 4u) : (uint16_t)(wm.child_max_size + 2u));
     guest_wr16(bus, wm.status_addr + WM_STATUS_OFF_MP_MAX_RECV,
-               wm.aid == 0 ? wm.child_max_size : wm.parent_max_size);
+               wm.aid == 0 ? (uint16_t)(wm.child_max_size + 2u) : (uint16_t)(wm.parent_max_size + 4u));
     guest_wr16(bus, wm.status_addr + WM_STATUS_OFF_MP_MIN_FREQ, wm.mp_freq ? wm.mp_freq : 1u);
     guest_wr16(bus, wm.status_addr + WM_STATUS_OFF_MP_FREQ, wm.mp_freq ? wm.mp_freq : 1u);
     guest_wr16(bus, wm.status_addr + WM_STATUS_OFF_MP_MAX_FREQ, 16u);
@@ -666,8 +673,8 @@ static void flush_pxi_queue(bus_t *bus) {
             uint16_t cb_apiid = (e->payload_len >= 2u) ? rd_le16(e->payload) : 0u;
             uint32_t dst_addr = wm.fifo7to9_addr;
             if (cb_apiid >= 128u) {
-                dst_addr += (uint32_t)(wm.fifo7to9_slot % 3u) * 84u;
-                wm.fifo7to9_slot = (uint8_t)((wm.fifo7to9_slot + 1u) % 3u);
+                dst_addr += 84u + (uint32_t)(wm.fifo7to9_slot & 1u) * 84u;
+                wm.fifo7to9_slot = (uint8_t)((wm.fifo7to9_slot + 1u) & 1u);
             }
             guest_write(bus, dst_addr, e->payload, e->payload_len);
             data = dst_addr;
@@ -795,7 +802,7 @@ static void build_bss_desc(uint8_t *bss) {
     wr_le32(bss + 0x44, wm.ggid);
     wr_le16(bss + 0x48, wm.tgid);
     bss[0x4A] = (uint8_t)wm.user_game_info_len;
-    bss[0x4B] = (uint8_t)(wm.entry_flag ? 1u : 0u); /* attribute bit 0 = entry */
+    bss[0x4B] = wm.entry_flag; /* attribute: ENTRY (bit0), MB (bit1), KS (bit2), CS (bit3) */
     wr_le16(bss + 0x4C, wm.parent_max_size);
     wr_le16(bss + 0x4E, wm.child_max_size);
     if (wm.user_game_info_len && wm.user_game_info_len <= WM_USER_GAME_INFO_MAX)
@@ -814,7 +821,14 @@ static void broadcast_beacon(void) {
  * -------------------------------------------------------------------------- */
 
 static void port12_reset_staging(void) {
+    if (wm.port12_session_active && !wm.port12_session_stalled &&
+        (wm.frame_counter - wm.port12_session_start_frame) >= 600u &&
+        wm.auto_backoff_frames > 0u) {
+        wm.auto_backoff_frames--;
+    }
     wm.port12_session_active = 0;
+    wm.port12_session_start_frame = 0;
+    wm.port12_session_stalled = 0;
     wm.port12_send_count = 0;
     wm.port12_credits = 0;
     memset(wm.port12_delivered, 0, sizeof(wm.port12_delivered));
@@ -827,6 +841,14 @@ static void port12_reset_staging(void) {
     wm.port12_cli_q_head = 0;
     wm.port12_cli_q_tail = 0;
     wm.port12_cli_q_count = 0;
+}
+
+static void port12_begin_session(void) {
+    if (!wm.port12_session_active) {
+        wm.port12_session_active = 1;
+        wm.port12_session_start_frame = wm.frame_counter;
+        wm.port12_session_stalled = 0;
+    }
 }
 
 static void port12_enqueue_rx(uint16_t aid, uint16_t seq_no,
@@ -955,21 +977,27 @@ static void port12_prebuffer_neutral_inputs(void) {
      * WmDataSharingReceiveData only accepts 2 packets ahead of writeIndex
      * (ds[writeIndex], ds[writeIndex + 1]). Stage D_extra neutral payloads in
      * port12_q and pace delivery 1-for-1 as Parent's SET_MP_DATA frees slots. */
-    uint32_t target_delay_frames = 2u;
+    uint32_t target_delay_frames = 3u;
     if (g_wm_hle_delay_frames >= 2) {
         target_delay_frames = (uint32_t)g_wm_hle_delay_frames;
-    } else if (wm.rtt_ms > 0u) {
-        /* Add +2 frames (~33ms) of jitter headroom above base RTT so Wi-Fi/hotspot
-         * latency spikes don't drain ds[] and stall MKDS's lockstep race loop. */
-        target_delay_frames = (wm.rtt_ms + 16u) / 17u + 2u;
-        if (target_delay_frames < 4u)
-            target_delay_frames = 4u;
-        if (target_delay_frames > 8u)
-            target_delay_frames = 8u;
+    } else {
+        if (wm.rtt_ms > 0u) {
+            /* Use RTT + 2*RTTVAR + 4ms phase margin so low-jitter LAN/USB can
+             * drop to 2-3 frames while jittery Wi-Fi scales up automatically. */
+            uint32_t budget_ms = wm.rtt_ms + 2u * wm.rtt_var_ms + 4u;
+            target_delay_frames = (budget_ms + 16u) / 17u + 1u + wm.auto_backoff_frames;
+        } else {
+            target_delay_frames = 3u + wm.auto_backoff_frames;
+        }
+        if (target_delay_frames < 2u)
+            target_delay_frames = 2u;
+        if (target_delay_frames > 10u)
+            target_delay_frames = 10u;
     }
     uint32_t d_extra = (target_delay_frames > 2u) ? (target_delay_frames - 2u) : 0u;
-    wm_diag_log("SeedlessDS: WM_HLE p12_prebuf cfg=%d rtt=%u target=%u d_extra=%u cbmp=%04x",
-                g_wm_hle_delay_frames, wm.rtt_ms, target_delay_frames, d_extra, wm.child_bitmap);
+    wm_diag_log("SeedlessDS: WM_HLE p12_prebuf cfg=%d rtt=%u var=%u bkoff=%u target=%u d_extra=%u cbmp=%04x",
+                g_wm_hle_delay_frames, wm.rtt_ms, wm.rtt_var_ms,
+                wm.auto_backoff_frames, target_delay_frames, d_extra, wm.child_bitmap);
     if (d_extra == 0u)
         return;
 
@@ -1084,6 +1112,8 @@ static void handle_wm_command(bus_t *bus, uint32_t cmd_addr) {
     case WM_APIID_DISABLE:
         send_disconnect_notice(0xffffu);
         wm.mp_flag = 0;
+        wm.port_send_pending_mask = 0;
+        wm.mp_recv_buf_dirty = 0;
         wm.child_bitmap = 0;
         wm.aid = 0;
         port12_reset_staging();
@@ -1095,6 +1125,9 @@ static void handle_wm_command(bus_t *bus, uint32_t cmd_addr) {
     case WM_APIID_RESET:
         send_disconnect_notice(0xffffu);
         wm.mp_flag = 0;
+        wm.port_send_pending_mask = 0;
+        wm.mp_recv_buf_dirty = 0;
+        wm.mp_recv_buf_addr = 0;
         wm.child_bitmap = 0;
         wm.aid = 0;
         wm.scan_active = 0;
@@ -1119,6 +1152,9 @@ static void handle_wm_command(bus_t *bus, uint32_t cmd_addr) {
     case WM_APIID_END:
         send_disconnect_notice(0xffffu);
         wm.mp_flag = 0;
+        wm.port_send_pending_mask = 0;
+        wm.mp_recv_buf_dirty = 0;
+        wm.mp_recv_buf_addr = 0;
         wm.child_bitmap = 0;
         wm.aid = 0;
         wm.scan_active = 0;
@@ -1141,15 +1177,19 @@ static void handle_wm_command(bus_t *bus, uint32_t cmd_addr) {
                 guest_read(bus, ugi_addr, wm.user_game_info, wm.user_game_info_len);
             wm.ggid = rd_le32(wm.pparam_raw + 0x08);
             wm.tgid = rd_le16(wm.pparam_raw + 0x0C);
-            wm.entry_flag = rd_le16(wm.pparam_raw + 0x0E);
+            wm.entry_flag = (uint8_t)(
+                (rd_le16(wm.pparam_raw + 0x0E) ? 1u : 0u) |
+                (rd_le16(wm.pparam_raw + 0x12) ? 2u : 0u) |
+                (rd_le16(wm.pparam_raw + 0x14) ? 4u : 0u) |
+                (rd_le16(wm.pparam_raw + 0x16) ? 8u : 0u));
             wm.max_entry = rd_le16(wm.pparam_raw + 0x10);
             wm.beacon_period = rd_le16(wm.pparam_raw + 0x18);
             wm.channel = rd_le16(wm.pparam_raw + 0x32);
             wm.parent_max_size = rd_le16(wm.pparam_raw + 0x34);
             wm.child_max_size = rd_le16(wm.pparam_raw + 0x36);
             wm.curr_tgid = wm.tgid;
-            wm_diag_log("SeedlessDS: WM_HLE set_pparam ggid=%08x tgid=%04x maxe=%u ch=%u pmax=%u cmax=%u",
-                        wm.ggid, wm.tgid, wm.max_entry, wm.channel,
+            wm_diag_log("SeedlessDS: WM_HLE set_pparam ggid=%08x tgid=%04x attr=%02x maxe=%u ch=%u pmax=%u cmax=%u",
+                        wm.ggid, wm.tgid, wm.entry_flag, wm.max_entry, wm.channel,
                         wm.parent_max_size, wm.child_max_size);
         }
         queue_simple_cb(apiid, WM_ERRCODE_SUCCESS);
@@ -1170,19 +1210,25 @@ static void handle_wm_command(bus_t *bus, uint32_t cmd_addr) {
         wm.ggid = ggid;
         wm.tgid = tgid;
         wm.curr_tgid = tgid;
-        wm.entry_flag = (attr & 1u) ? 1u : 0u;
+        wm.entry_flag = (uint8_t)(attr & 0x0fu);
         wr_le32(wm.pparam_raw + 0x08, ggid);
         wr_le16(wm.pparam_raw + 0x0C, tgid);
         wr_le16(wm.pparam_raw + 0x0E, wm.entry_flag);
+        if (wm.state == WM_STATE_PARENT || wm.state == WM_STATE_MP_PARENT)
+            broadcast_beacon();
         queue_simple_cb(apiid, WM_ERRCODE_SUCCESS);
         break;
     }
 
-    case WM_APIID_SET_ENTRY:
-        wm.entry_flag = (uint16_t)(rd_le32(cmd_buf + 4) & 0xffffu);
+    case WM_APIID_SET_ENTRY: {
+        uint16_t enabled = (uint16_t)(rd_le32(cmd_buf + 4) & 1u);
+        wm.entry_flag = (uint8_t)((wm.entry_flag & ~0x01u) | enabled);
         wr_le16(wm.pparam_raw + 0x0E, wm.entry_flag);
+        if (wm.state == WM_STATE_PARENT || wm.state == WM_STATE_MP_PARENT)
+            broadcast_beacon();
         queue_simple_cb(apiid, WM_ERRCODE_SUCCESS);
         break;
+    }
 
     case WM_APIID_SET_BEACON_PERIOD:
         wm.beacon_period = (uint16_t)(rd_le32(cmd_buf + 4) & 0xffffu);
@@ -1239,6 +1285,8 @@ static void handle_wm_command(bus_t *bus, uint32_t cmd_addr) {
         wm.state = WM_STATE_IDLE;
         wm.child_bitmap = 0;
         wm.mp_flag = 0;
+        wm.port_send_pending_mask = 0;
+        wm.mp_recv_buf_dirty = 0;
         port12_reset_staging();
         if (nds_platform_default()->network.wireless_mp_host)
             nds_platform_default()->network.wireless_mp_host(nds_platform_default()->user, 0);
@@ -1309,10 +1357,14 @@ static void handle_wm_command(bus_t *bus, uint32_t cmd_addr) {
         send_disconnect_notice(wm.aid == 0 ? bmp : 0xffffu);
         if (wm.aid == 0) {
             wm.child_bitmap &= (uint16_t)~bmp;
+            if (wm.child_bitmap == 0)
+                wm.port_send_pending_mask = 0;
         } else {
             wm.aid = 0;
             wm.state = WM_STATE_IDLE;
             wm.mp_flag = 0;
+            wm.port_send_pending_mask = 0;
+            wm.mp_recv_buf_dirty = 0;
             port12_reset_staging();
         }
         uint8_t cb[16];
@@ -1333,6 +1385,8 @@ static void handle_wm_command(bus_t *bus, uint32_t cmd_addr) {
         uint16_t freq = rd_le16(cmd_buf + 0x1A); /* WMMPParam.frequency */
         wm.mp_freq = freq ? freq : 1u;
         wm.mp_flag = 1;
+        wm.port_send_pending_mask = 0;
+        wm.mp_recv_buf_dirty = 0;
         port12_reset_staging();
         wm.state = (wm.aid == 0) ? WM_STATE_MP_PARENT : WM_STATE_MP_CHILD;
 
@@ -1389,8 +1443,7 @@ static void handle_wm_command(bus_t *bus, uint32_t cmd_addr) {
         if (port == WM_PORT_DS) {
             wm.last_port12_tx_frame = wm.frame_counter;
             if (wm.aid != 0) {
-                if (!wm.port12_session_active)
-                    wm.port12_session_active = 1;
+                port12_begin_session();
                 wm.port12_send_count++;
                 port12_drain_cli_credits(bus);
             }
@@ -1398,7 +1451,7 @@ static void handle_wm_command(bus_t *bus, uint32_t cmd_addr) {
         if (wm.aid == 0 && port == WM_PORT_DS) {
             if (!wm.port12_session_active) {
                 port12_reset_staging();
-                wm.port12_session_active = 1;
+                port12_begin_session();
                 wm.port12_credits = 0u; /* Wait for 2nd initial doubleMode send (wi=2) */
             } else if (wm.port12_send_count == 1u) {
                 /* Both initial doubleMode sends (ds[0], ds[1]) are now queued;
@@ -1435,7 +1488,18 @@ static void handle_wm_command(bus_t *bus, uint32_t cmd_addr) {
         wr_le32(cb + 0x20, user_arg);
         wr_le16(cb + 0x24, wm.aid == 0 ? wm.parent_max_size : wm.child_max_size);
         wr_le16(cb + 0x26, wm.aid == 0 ? wm.child_max_size : wm.parent_max_size);
-        queue_wm_cb(cb, 40);
+        if (port == 1u || port == 4u) {
+            /* Pace continuous stream/DLP ports (port 1 MB_Parent, port 4 stream)
+             * at 1 MP frame per VBlank (60 Hz) instead of spinning every 3 scanlines
+             * (5200 Hz) and flooding cb_q / starving MBi_TaskThread or port 14. */
+            uint8_t p = (uint8_t)(port & 0x0fu);
+            if (wm.port_send_pending_mask & (1u << p))
+                queue_wm_cb(wm.port_send_cb[p], 40);
+            memcpy(wm.port_send_cb[p], cb, sizeof(wm.port_send_cb[p]));
+            wm.port_send_pending_mask |= (uint16_t)(1u << p);
+        } else {
+            queue_wm_cb(cb, 40);
+        }
 
         if (wm.aid == 0 && port == WM_PORT_DS)
             port12_drain_credits();
@@ -1444,6 +1508,8 @@ static void handle_wm_command(bus_t *bus, uint32_t cmd_addr) {
 
     case WM_APIID_END_MP:
         wm.mp_flag = 0;
+        wm.port_send_pending_mask = 0;
+        wm.mp_recv_buf_dirty = 0;
         port12_reset_staging();
         wm.state = (wm.aid == 0) ? WM_STATE_PARENT : WM_STATE_CHILD;
         queue_simple_cb(apiid, WM_ERRCODE_SUCCESS);
@@ -1697,10 +1763,51 @@ static void handle_rx_port_data(bus_t *bus, const pwm_wire_hdr_t *h, const uint8
     }
 
     if (wm.aid != 0 && h->port == WM_PORT_DS && h->src_aid == 0) {
-        if (!wm.port12_session_active)
-            wm.port12_session_active = 1;
+        port12_begin_session();
         port12_cli_enqueue_rx(h->src_aid, h->src_mac, h->seq, payload + 2, data_len);
         port12_drain_cli_credits(bus);
+        return;
+    }
+
+    /* NitroSDK MB_Parent reads WM_PORT_BT (port 1) via WMMpRecvHeader in
+     * WM_STATECODE_MPEND_IND (not WM_SetPortCallback), and uses childMaxSize <= 16 (8B).
+     * In-game MP (e.g. MKDS cmax=54) registers WM_SetPortCallback(1, ...). */
+    if (wm.aid == 0 && h->port == 1u && h->src_aid >= 1u && h->src_aid <= WM_MAX_CHILDREN &&
+        wm.mp_recv_buf_addr && data_len <= 256u && wm.child_max_size <= 16u) {
+        uint8_t hdr[20u + 256u];
+        memset(hdr, 0, 20u);
+        wr_le16(hdr + 0x00, (uint16_t)(1u << h->src_aid)); /* bitmap */
+        wr_le16(hdr + 0x02, 0u);                            /* errBitmap */
+        wr_le16(hdr + 0x04, 1u);                            /* count */
+        wr_le16(hdr + 0x06, (uint16_t)(10u + data_len));    /* length */
+        wr_le16(hdr + 0x08, 1u);                            /* txCount */
+        wr_le16(hdr + 0x0A, data_len);                      /* WMMpRecvData.length */
+        wr_le16(hdr + 0x0C, 0x0010u);                       /* rate_rssi */
+        wr_le16(hdr + 0x0E, h->src_aid);                    /* aid */
+        wr_le16(hdr + 0x10, 0u);                            /* noResponse */
+        wr_le16(hdr + 0x12, (uint16_t)(0x1000u | (h->port & 0x0fu))); /* wmHeader */
+        memcpy(hdr + 0x14, payload + 2, data_len);
+        guest_write(bus, wm.mp_recv_buf_addr, hdr, 20u + data_len);
+        wm.mp_recv_buf_dirty = 1u;
+        {
+            static uint8_t last_mb_type;
+            static uint32_t mb_rx_cnt;
+            if (mb_rx_cnt < 6u || hdr[0x14] != last_mb_type) {
+                last_mb_type = hdr[0x14];
+                wm_diag_log("SeedlessDS: WM_HLE mb_rx aid=%u buf=%08x cbmp=%04x st=%u b=%02x,%02x ggid=%08x",
+                            h->src_aid, wm.mp_recv_buf_addr, wm.child_bitmap, wm.state,
+                            hdr[0x14], hdr[0x15], data_len >= 6 ? rd_le32(hdr + 0x16) : 0u);
+            }
+            mb_rx_cnt++;
+        }
+
+        uint8_t cb[40];
+        memset(cb, 0, sizeof(cb));
+        wr_le16(cb + 0x00, WM_APIID_START_MP);
+        wr_le16(cb + 0x02, WM_ERRCODE_SUCCESS);
+        wr_le16(cb + 0x04, WM_STATECODE_MPEND_IND);
+        wr_le32(cb + 0x08, wm.mp_recv_buf_addr);
+        queue_wm_cb(cb, 40);
         return;
     }
 
@@ -1734,8 +1841,11 @@ static void poll_lan_rx(bus_t *bus) {
 
         if (h->echo_ts_ms != 0u) {
             uint32_t sample = now_ms() - h->echo_ts_ms;
-            if (sample < 5000u)
+            if (sample < 5000u) {
+                uint32_t diff = (sample > wm.rtt_ms) ? (sample - wm.rtt_ms) : (wm.rtt_ms - sample);
+                wm.rtt_var_ms = wm.rtt_var_ms ? (wm.rtt_var_ms * 3u + diff) / 4u : diff;
                 wm.rtt_ms = wm.rtt_ms ? (wm.rtt_ms * 3u + sample) / 4u : sample;
+            }
         }
 
         switch (h->type) {
@@ -1821,12 +1931,22 @@ void wm_hle_tick(bus_t *bus) {
     int sl_changed = (sl != wm.last_scanline);
     uint32_t sl_delta = (sl + 263u - wm.last_scanline) % 263u;
     int is_vblank = (sl == 192u && wm.last_scanline != 192u);
+    int is_midframe = (sl == 96u && wm.last_scanline != 96u);
     wm.last_scanline = sl;
     if (sl_changed) {
         if (sl_delta > 4u)
             wm.pxi_cooldown = 0u;
         else if (wm.pxi_cooldown > 0u)
             wm.pxi_cooldown--;
+    }
+
+    if (is_midframe && wm.port_send_pending_mask) {
+        for (uint8_t p = 0; p < 16u && (wm.cb_count < PWM_CB_QUEUE_CAP / 2u); p++) {
+            if (wm.port_send_pending_mask & (1u << p)) {
+                wm.port_send_pending_mask &= (uint16_t)~(1u << p);
+                queue_wm_cb(wm.port_send_cb[p], 40);
+            }
+        }
     }
 
     if (is_vblank) {
@@ -1837,6 +1957,14 @@ void wm_hle_tick(bus_t *bus) {
                 wm.beacon_timer = 0;
                 if (wm.entry_flag)
                     broadcast_beacon();
+                if (wm.beacon_ind_flag) {
+                    uint8_t cb[56];
+                    memset(cb, 0, sizeof(cb));
+                    wr_le16(cb + 0x00, WM_APIID_START_PARENT);
+                    wr_le16(cb + 0x02, WM_ERRCODE_SUCCESS);
+                    wr_le16(cb + 0x08, 2u); /* WM_STATECODE_BEACON_SENT */
+                    queue_wm_cb(cb, 48);
+                }
             }
         }
 
@@ -1876,13 +2004,21 @@ void wm_hle_tick(bus_t *bus) {
         if (wm.mp_flag && (wm.cb_count < PWM_CB_QUEUE_CAP / 2u)) {
             uint16_t freq = wm.mp_freq ? wm.mp_freq : 1u;
             if ((wm.frame_counter % freq) == 0u) {
-                uint8_t cb[40];
-                memset(cb, 0, sizeof(cb));
-                wr_le16(cb + 0x00, WM_APIID_START_MP);
-                wr_le16(cb + 0x02, WM_ERRCODE_SUCCESS);
-                wr_le16(cb + 0x04, wm.aid == 0 ? WM_STATECODE_MPEND_IND : WM_STATECODE_MP_IND);
-                wr_le32(cb + 0x08, wm.mp_recv_buf_addr);
-                queue_wm_cb(cb, 40);
+                if (wm.mp_recv_buf_dirty) {
+                    wm.mp_recv_buf_dirty = 0u;
+                } else {
+                    if (wm.aid == 0 && wm.mp_recv_buf_addr) {
+                        uint8_t z[2] = {0u, 0u};
+                        guest_write(bus, wm.mp_recv_buf_addr + 4u, z, 2u);
+                    }
+                    uint8_t cb[40];
+                    memset(cb, 0, sizeof(cb));
+                    wr_le16(cb + 0x00, WM_APIID_START_MP);
+                    wr_le16(cb + 0x02, WM_ERRCODE_SUCCESS);
+                    wr_le16(cb + 0x04, wm.aid == 0 ? WM_STATECODE_MPEND_IND : WM_STATECODE_MP_IND);
+                    wr_le32(cb + 0x08, wm.mp_recv_buf_addr);
+                    queue_wm_cb(cb, 40);
+                }
             }
         }
 
@@ -1895,6 +2031,13 @@ void wm_hle_tick(bus_t *bus) {
              wm.frame_counter - wm.last_port12_rx_frame >= 120u) &&
             wm.frame_counter - wm.last_stall_log_frame >= 120u) {
             wm.last_stall_log_frame = wm.frame_counter;
+            if (!wm.port12_session_stalled) {
+                wm.port12_session_stalled = 1;
+                wm.auto_backoff_frames = (wm.auto_backoff_frames == 0u)
+                    ? 1u : (uint8_t)(wm.auto_backoff_frames * 2u);
+                if (wm.auto_backoff_frames > 4u)
+                    wm.auto_backoff_frames = 4u;
+            }
             arm_t *cpu9 = (bus->arm9_pagetable) ? bus->arm9_pagetable->cpu : NULL;
             wm_diag_log("SeedlessDS: WM_HLE P12_STALL f=%u tx_age=%u rx_age=%u send=%u cred=%u deliv=%u,%u q=%u,%u cdel=%u cq=%u cb=%u fifo=%02x",
                         wm.frame_counter,
