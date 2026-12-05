@@ -210,13 +210,17 @@ if [[ -f "$ROOT/seedlessds_libretro.info" ]]; then
     "${ADB[@]}" shell "chmod 644 $ANDROID_INFO_Q"
 fi
 "${ADB[@]}" shell am force-stop "$ANDROID_PACKAGE"
-"${ADB[@]}" shell "run-as $ANDROID_PACKAGE test -d files"
+"${ADB[@]}" shell "run-as $ANDROID_PACKAGE sh -c 'mkdir -p files cores'"
 cat "$ANDROID_CORE_LOCAL" | "${ADB[@]}" shell -T \
     "run-as $ANDROID_PACKAGE sh -c 'cat > $ANDROID_CORE_PRIVATE_REL'"
 "${ADB[@]}" shell "run-as $ANDROID_PACKAGE chmod 755 $ANDROID_CORE_PRIVATE_REL"
+cat "$ANDROID_CORE_LOCAL" | "${ADB[@]}" shell -T \
+    "run-as $ANDROID_PACKAGE sh -c 'cat > cores/seedlessds_libretro.so'"
+"${ADB[@]}" shell "run-as $ANDROID_PACKAGE chmod 755 cores/seedlessds_libretro.so"
 ANDROID_CORE_HASH=$(sha256sum "$ANDROID_CORE_LOCAL" | awk '{print $1}')
 ANDROID_DOWNLOAD_HASH=$("${ADB[@]}" shell "sha256sum $ANDROID_CORE_Q" | awk '{print $1}')
 ANDROID_PRIVATE_HASH=$("${ADB[@]}" shell "run-as $ANDROID_PACKAGE sha256sum $ANDROID_CORE_PRIVATE_Q" | awk '{print $1}')
+ANDROID_INSTALLED_HASH=$("${ADB[@]}" shell "run-as $ANDROID_PACKAGE sha256sum cores/seedlessds_libretro.so" | awk '{print $1}')
 [[ "$ANDROID_CORE_HASH" == "$ANDROID_DOWNLOAD_HASH" ]] || {
     echo "Android Downloads core hash mismatch" >&2
     exit 1
@@ -225,8 +229,13 @@ ANDROID_PRIVATE_HASH=$("${ADB[@]}" shell "run-as $ANDROID_PACKAGE sha256sum $AND
     echo "Android private core hash mismatch" >&2
     exit 1
 }
+[[ "$ANDROID_CORE_HASH" == "$ANDROID_INSTALLED_HASH" ]] || {
+    echo "Android installed core hash mismatch" >&2
+    exit 1
+}
 echo "Android Downloads core SHA-256: $ANDROID_DOWNLOAD_HASH"
 echo "Android RetroArch core SHA-256: $ANDROID_PRIVATE_HASH"
+echo "Android installed core SHA-256: $ANDROID_INSTALLED_HASH"
 
 COMPONENT="$ANDROID_PACKAGE/com.retroarch.browser.retroactivity.RetroActivityFuture"
 echo "Launching the tablet ROM with the private Android core..."

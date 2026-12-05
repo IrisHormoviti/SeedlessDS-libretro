@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "memory/dlp_client.h"
+#include "memory/dlp_stream.h"
 #include "seedlessds/platform.h"
 #include "dlp_ui.h"
 
@@ -380,8 +381,166 @@ static void test_mkds_510_byte_blocks_and_late_disconnect(void) {
     printf("PASS: test_mkds_510_byte_blocks_and_late_disconnect\n");
 }
 
+static void test_dlp_stream_compression_and_bulk_download(void) {
+    /* 1. Bitstream LZSS compression/decompression edge cases */
+    uint8_t src[DLP_BULK_RAW_MAX];
+    uint8_t comp[DLP_BULK_RAW_MAX];
+    uint8_t decomp[DLP_BULK_RAW_MAX];
+
+    for (size_t i = 0; i < sizeof(src); i++)
+        src[i] = (uint8_t)((i & 0x0fu) ^ ((i >> 6) & 0x03u));
+    size_t clen = dlp_stream_compress(src, sizeof(src), comp, sizeof(comp));
+    assert(clen > 0u && clen < sizeof(src));
+    assert(dlp_stream_decompress(comp, clen, decomp, sizeof(src)) == sizeof(src));
+    assert(memcmp(src, decomp, sizeof(src)) == 0);
+
+    /* Truncated/corrupt stream must fail cleanly */
+    assert(dlp_stream_decompress(comp, clen / 2u, decomp, sizeof(src)) == 0u);
+    assert(dlp_stream_decompress(comp, clen, decomp, sizeof(src) + 1u) == 0u);
+
+    /* 1-byte input */
+    uint8_t one = 0x5Au;
+    assert(dlp_stream_compress(&one, 1u, comp, sizeof(comp)) == 0u);
+
+    /* Incompressible pseudo-random data returns 0 (caller sends raw) */
+    uint32_t rng = 0x12345678u;
+    for (size_t i = 0; i < sizeof(src); i++) {
+        rng = rng * 1664525u + 1013904223u;
+        src[i] = (uint8_t)(rng >> 24);
+    }
+    assert(dlp_stream_compress(src, sizeof(src), comp, sizeof(comp)) == 0u);
+
+    /* 2. End-to-end DLP client bulk stream download */
+    tx_count = 0;
+    dlp_client_init(&mock_plat, NULL, 0, 0);
+    dlp_client_start_scan();
+    const uint8_t host_mac[6] = {0x00, 0x09, 0xbf, 0x44, 0x55, 0x66};
+    const uint32_t ggid = 0x00000025u;
+    const uint16_t tgid = 0x2233u;
+    uint8_t pkt[40 + DLP_BULK_HDR_SIZE + DLP_BULK_RAW_MAX];
+
+    uint8_t bss[192];
+    memset(bss, 0, sizeof(bss));
+    wr16(bss + 0x00, 96u);
+    memcpy(bss + 0x04, host_mac, 6);
+    wr16(bss + 0x36, 7u);
+    bss[0x4A] = 16u;
+    bss[0x4B] = 0x03u;
+    wr16(bss + 0x4C, 510u);
+    wr16(bss + 0x4E, 8u);
+    wr32(bss + 0x50, ggid);
+    bss[0x54] = (uint8_t)((1u << 2) | 2u); /* attr = volat */
+    bss[0x5A] = 1u; /* now_players */
+    build_pwm_header(pkt, 1, 0, 0, host_mac, ggid, tgid, sizeof(bss));
+    memcpy(pkt + 40, bss, sizeof(bss));
+    dlp_client_feed_packet(0, pkt, 40u + sizeof(bss));
+
+    assert(dlp_client_join(0) == 1);
+    build_pwm_header(pkt, 3, 0, 0, host_mac, ggid, tgid, 2u);
+    wr16(pkt + 40, 1u);
+    dlp_client_feed_packet(0, pkt, 42u);
+
+    build_pwm_header(pkt, 6, 0, 1, host_mac, ggid, tgid, 3u);
+    wr16(pkt + 40, 0x0002u);
+    pkt[42] = 1u; /* PARENT_SENDSTART */
+    dlp_client_feed_packet(0, pkt, 43u);
+
+    uint8_t seg0[0x1000];
+    uint8_t seg1[8192];
+    uint8_t seg2[4096];
+    memset(seg0, 0, sizeof(seg0));
+    memcpy(seg0, "MARIOKARTDS", 11);
+    memcpy(seg0 + 0x0C, "AMCE", 4);
+    for (size_t i = 0; i < sizeof(seg1); i++)
+        seg1[i] = (uint8_t)((i * 3u) ^ (i >> 5));
+    for (size_t i = 0; i < sizeof(seg2); i++)
+        seg2[i] = (uint8_t)(0x80u + (i & 0x3fu));
+
+    uint8_t dlinfo[64];
+    memset(dlinfo, 0, sizeof(dlinfo));
+    wr32(dlinfo + 0, 0x02000800u);
+    wr32(dlinfo + 4, 0x02380000u);
+    wr32(dlinfo + 12 + 0x08, sizeof(seg0));
+    wr32(dlinfo + 12 + 0x10 + 0x04, 0x02000000u);
+    wr32(dlinfo + 12 + 0x10 + 0x08, sizeof(seg1));
+    wr32(dlinfo + 12 + 0x20 + 0x04, 0x02380000u);
+    wr32(dlinfo + 12 + 0x20 + 0x08, sizeof(seg2));
+    build_pwm_header(pkt, 6, 0, 1, host_mac, ggid, tgid, 2u + 1u + 64u);
+    wr16(pkt + 40, 0x0002u);
+    pkt[42] = 3u; /* PARENT_DL_FILEINFO */
+    memcpy(pkt + 43, dlinfo, sizeof(dlinfo));
+    dlp_client_feed_packet(0, pkt, 43u + sizeof(dlinfo));
+
+    uint32_t total = (uint32_t)(sizeof(seg0) + sizeof(seg1) + sizeof(seg2));
+    uint8_t *full = (uint8_t *)malloc(total);
+    assert(full != NULL);
+    memcpy(full, seg0, sizeof(seg0));
+    memcpy(full + sizeof(seg0), seg1, sizeof(seg1));
+    memcpy(full + sizeof(seg0) + sizeof(seg1), seg2, sizeof(seg2));
+
+    tx_count = 0;
+    for (uint32_t off = 0; off < total; off += DLP_BULK_RAW_MAX) {
+        uint16_t rlen = (total - off > DLP_BULK_RAW_MAX)
+                            ? (uint16_t)DLP_BULK_RAW_MAX
+                            : (uint16_t)(total - off);
+        uint8_t bulk[DLP_BULK_HDR_SIZE + DLP_BULK_RAW_MAX];
+        size_t c = dlp_stream_compress(full + off, rlen,
+                                       bulk + DLP_BULK_HDR_SIZE, rlen);
+        dlp_bulk_hdr_t bh;
+        bh.kind = DLP_BULK_KIND_DLP_SEG;
+        bh.flags = (off + rlen >= total) ? DLP_BULK_FLAG_END : 0u;
+        bh.raw_len = rlen;
+        bh.offset = off;
+        bh.total_size = total;
+        bh.fid = 1u;
+        bh.reserved = 0u;
+        size_t blen;
+        if (c > 0u && c < rlen) {
+            bh.flags |= DLP_BULK_FLAG_COMPRESSED;
+            blen = c;
+        } else {
+            memcpy(bulk + DLP_BULK_HDR_SIZE, full + off, rlen);
+            blen = rlen;
+        }
+        dlp_bulk_write_hdr(bulk, &bh);
+        build_pwm_header(pkt, 9 /* PWM_MSG_BULK_STREAM */, 0, 0, host_mac,
+                         ggid, tgid, (uint16_t)(DLP_BULK_HDR_SIZE + blen));
+        memcpy(pkt + 40, bulk, DLP_BULK_HDR_SIZE + blen);
+        dlp_client_feed_packet(0, pkt, 40u + DLP_BULK_HDR_SIZE + blen);
+        if (off == 0u) {
+            /* Duplicate chunk 0 must not double-count or trigger STOPREQ early */
+            dlp_client_feed_packet(0, pkt, 40u + DLP_BULK_HDR_SIZE + blen);
+            for (int i = 0; i < tx_count; i++)
+                assert(!(tx_lens[i] >= 43u && tx_packets[i][4] == 6u && tx_packets[i][42] == 10u));
+        }
+    }
+    free(full);
+
+    int sent_stopreq = 0;
+    for (int i = 0; i < tx_count; i++) {
+        if (tx_lens[i] >= 43u && tx_packets[i][4] == 6u && tx_packets[i][42] == 10u)
+            sent_stopreq = 1;
+    }
+    assert(sent_stopreq == 1);
+
+    build_pwm_header(pkt, 6, 0, 1, host_mac, ggid, tgid, 3u);
+    wr16(pkt + 40, 0x0002u);
+    pkt[42] = 5u; /* PARENT_BOOTREQ */
+    dlp_client_feed_packet(0, pkt, 43u);
+
+    const uint8_t *rom = NULL;
+    size_t rom_sz = 0;
+    uint8_t mb_param[DLP_MBPARAM_SIZE];
+    assert(dlp_client_take_boot_image(&rom, &rom_sz, mb_param) == 1);
+    assert(memcmp(rom + rd32(rom + 0x20), seg1, sizeof(seg1)) == 0);
+    assert(memcmp(rom + rd32(rom + 0x30), seg2, sizeof(seg2)) == 0);
+    dlp_client_reset();
+    printf("PASS: test_dlp_stream_compression_and_bulk_download\n");
+}
+
 int main(void) {
     test_beacon_reassembly_and_download();
     test_mkds_510_byte_blocks_and_late_disconnect();
+    test_dlp_stream_compression_and_bulk_download();
     return 0;
 }

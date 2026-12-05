@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include "memory/io_common.h"
+#include "memory/dlp_stream.h"
 #include "seedlessds/platform.h"
 
 /* --------------------------------------------------------------------------
@@ -26,8 +27,9 @@ enum {
     PWM_MSG_JOIN_REQ   = 2,
     PWM_MSG_JOIN_ACK   = 3,
     PWM_MSG_JOIN_NAK   = 4,
-    PWM_MSG_DISCONNECT = 5,
-    PWM_MSG_PORT_DATA  = 6,
+    PWM_MSG_DISCONNECT  = 5,
+    PWM_MSG_PORT_DATA   = 6,
+    PWM_MSG_BULK_STREAM = 9,
 };
 
 enum {
@@ -159,6 +161,9 @@ static struct {
     uint8_t *seg_buf[3];
     uint8_t *recv_bitmap;
     size_t   recv_bitmap_bytes;
+    uint8_t  bulk_active;
+    uint32_t bulk_bytes_got;
+    uint32_t bulk_next_off;
 
     /* Assembled boot image + MBParam */
     uint8_t *boot_rom;
@@ -174,6 +179,9 @@ static void free_transfer_buffers(void) {
     free(dlp.recv_bitmap);
     dlp.recv_bitmap = NULL;
     dlp.recv_bitmap_bytes = 0;
+    dlp.bulk_active = 0;
+    dlp.bulk_bytes_got = 0;
+    dlp.bulk_next_off = 0;
 }
 
 static void free_boot_image(void) {
@@ -890,6 +898,73 @@ static void handle_pwm_packet(const uint8_t *buf, size_t len) {
         uint16_t dest_bitmap = rd16(payload);
         if (dlp.aid == 0 || (dest_bitmap & (1u << dlp.aid)) != 0u)
             handle_mb_parent_packet(ah, payload + 2, payload_len - 2u);
+    } else if (type == PWM_MSG_BULK_STREAM && src_aid == 0 &&
+               payload_len >= DLP_BULK_HDR_SIZE &&
+               dlp.got_dlinfo && dlp.state == DLP_STATE_DOWNLOADING) {
+        dlp_bulk_hdr_t bh;
+        dlp_bulk_read_hdr(payload, &bh);
+        uint32_t expected_total = dlp.seg[0].size + dlp.seg[1].size + dlp.seg[2].size;
+        if (bh.kind != DLP_BULK_KIND_DLP_SEG || bh.fid != ah->file_no ||
+            bh.raw_len == 0u || bh.raw_len > DLP_BULK_RAW_MAX ||
+            bh.total_size != expected_total ||
+            (uint64_t)bh.offset + bh.raw_len > expected_total) {
+            return;
+        }
+        const uint8_t *body = payload + DLP_BULK_HDR_SIZE;
+        size_t body_len = (size_t)payload_len - DLP_BULK_HDR_SIZE;
+        uint8_t raw[DLP_BULK_RAW_MAX];
+        const uint8_t *src = body;
+        if (bh.flags & DLP_BULK_FLAG_COMPRESSED) {
+            if (dlp_stream_decompress(body, body_len, raw, bh.raw_len) != bh.raw_len)
+                return;
+            src = raw;
+        } else if (body_len < bh.raw_len) {
+            return;
+        }
+
+        uint32_t copied = 0u;
+        uint32_t cur = bh.offset;
+        while (copied < bh.raw_len) {
+            uint32_t seg_start = 0u;
+            int seg_idx = 0;
+            if (cur >= dlp.seg[0].size + dlp.seg[1].size) {
+                seg_idx = 2;
+                seg_start = dlp.seg[0].size + dlp.seg[1].size;
+            } else if (cur >= dlp.seg[0].size) {
+                seg_idx = 1;
+                seg_start = dlp.seg[0].size;
+            }
+            uint32_t in_seg = cur - seg_start;
+            uint32_t seg_rem = dlp.seg[seg_idx].size - in_seg;
+            uint32_t take = bh.raw_len - copied;
+            if (take > seg_rem)
+                take = seg_rem;
+            if (dlp.seg_buf[seg_idx] && take > 0u)
+                memcpy(dlp.seg_buf[seg_idx] + in_seg, src + copied, take);
+            copied += take;
+            cur += take;
+        }
+
+        dlp.bulk_active = 1u;
+        dlp.got_first_data = 1u;
+        if (bh.offset == dlp.bulk_next_off) {
+            dlp.bulk_next_off += bh.raw_len;
+            dlp.bulk_bytes_got = dlp.bulk_next_off;
+        } else if (bh.offset < dlp.bulk_next_off &&
+                   bh.offset + bh.raw_len > dlp.bulk_next_off) {
+            dlp.bulk_next_off = bh.offset + bh.raw_len;
+            dlp.bulk_bytes_got = dlp.bulk_next_off;
+        }
+        if (dlp.bulk_bytes_got >= expected_total) {
+            dlp.got_blocks = dlp.total_blocks;
+            uint8_t stop[1] = { MB_COMM_TYPE_CHILD_STOPREQ };
+            send_mb_child_msg(ah, stop, sizeof(stop));
+            snprintf(dlp.status_text, sizeof(dlp.status_text), "Waiting to boot...");
+        } else if (expected_total > 0u) {
+            uint16_t est = (uint16_t)(((uint64_t)dlp.bulk_bytes_got * dlp.total_blocks) / expected_total);
+            if (est > dlp.got_blocks && est < dlp.total_blocks)
+                dlp.got_blocks = est;
+        }
     }
 }
 
@@ -1114,10 +1189,10 @@ void dlp_client_tick(void) {
 
     const nds_platform_t *plat = dlp_plat();
     if (plat && plat->network.wireless_receive_host_packet) {
-        uint8_t buf[2048];
+        uint8_t buf[8192];
         nds_wireless_rx_kind_t kind = NDS_WIRELESS_RX_FRAME;
         uint64_t ts = 0;
-        for (int i = 0; i < 64; i++) {
+        for (int i = 0; i < 256; i++) {
             int n = plat->network.wireless_receive_host_packet(
                 plat->user, buf, sizeof(buf), &ts, &kind, 0);
             if (n <= 0)
@@ -1149,7 +1224,7 @@ void dlp_client_tick(void) {
         }
         if (h->is_wm_hle &&
             (dlp.state == DLP_STATE_REQUESTING || dlp.state == DLP_STATE_DOWNLOADING) &&
-            t - dlp.last_tx_ms >= 50u) {
+            t - dlp.last_tx_ms >= 16u) {
             dlp.last_tx_ms = t;
             if (dlp.state == DLP_STATE_REQUESTING && dlp.got_sendstart && !dlp.got_dlinfo) {
                 send_mb_filereq_piece(h);
@@ -1160,7 +1235,7 @@ void dlp_client_tick(void) {
                 if (dlp.got_blocks >= dlp.total_blocks) {
                     uint8_t stop[1] = { MB_COMM_TYPE_CHILD_STOPREQ };
                     send_mb_child_msg(h, stop, sizeof(stop));
-                } else {
+                } else if (!dlp.bulk_active) {
                     send_mb_continue(h);
                 }
             }

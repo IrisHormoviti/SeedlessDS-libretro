@@ -18,10 +18,16 @@ gcc -Wall -Wextra -O2 -fno-strict-aliasing -Icore/include -Icore/src -Ideps \
     tests/test_wifi_hle.c core/src/memory/io_common.c -o "$HLE_TEST_BIN"
 "$HLE_TEST_BIN"
 gcc -Wall -Wextra -O2 -fno-strict-aliasing -Icore/include -Icore/src -Ideps \
-    tests/test_wm_hle.c core/src/memory/wm_hle.c core/src/ipc.c -o "$WM_HLE_TEST_BIN"
+    tests/test_wm_hle.c \
+    core/src/memory/wm_hle/wm_hle_core.c \
+    core/src/memory/wm_hle/wm_hle_mb.c \
+    core/src/memory/wm_hle/wm_hle_wbt.c \
+    core/src/memory/wm_hle/ext/wm_ext_mkds.c \
+    core/src/memory/wm_hle/ext/wm_ext_default.c \
+    core/src/memory/dlp_stream.c core/src/ipc.c -o "$WM_HLE_TEST_BIN"
 "$WM_HLE_TEST_BIN"
 gcc -Wall -Wextra -O2 -fno-strict-aliasing -Icore/include -Icore/src -Ilibretro -Ideps \
-    tests/test_dlp_client.c core/src/memory/dlp_client.c libretro/dlp_ui.c core/src/frontend/font_image.c -o "$DLP_TEST_BIN"
+    tests/test_dlp_client.c core/src/memory/dlp_client.c core/src/memory/dlp_stream.c libretro/dlp_ui.c core/src/frontend/font_image.c -o "$DLP_TEST_BIN"
 "$DLP_TEST_BIN"
 gcc -Wall -Wextra -O2 tests/test_mp_timing.c -o "$MP_TEST_BIN"
 "$MP_TEST_BIN"

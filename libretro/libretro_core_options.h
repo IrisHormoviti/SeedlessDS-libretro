@@ -73,56 +73,33 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "auto"
    },
    {
-      "seedlessds_local_wireless_sync",
-      "Local Wireless Sync Mode",
+      "seedlessds_local_wireless_lle",
+      "LLE (Compatibility Mode)",
       NULL,
-      "Adaptive limits client runahead after successful host acknowledgements. Strict Lockstep uses the full host timing for compatibility. Realtime makes client packet polling non-blocking and caps reply and acknowledgement waits at 50 ms.",
+      "Use low-level 802.11 wireless emulation (LLE) instead of high-level NitroSDK PXI WM HLE. Auto uses HLE for verified games and falls back to LLE for others. Enabled forces LLE for all games. Disabled forces HLE for all games.",
+      NULL,
+      "wireless",
+      {
+         { "auto", "Auto (HLE with LLE fallback)" },
+         { "enabled", "Enabled (Force LLE)" },
+         { "disabled", "Disabled (Force HLE)" },
+         { NULL, NULL },
+      },
+      "auto"
+   },
+   {
+      "seedlessds_local_wireless_sync",
+      "LLE Wireless Sync Mode",
+      NULL,
+      "Timing mode when LLE (Compatibility Mode) is enabled. Adaptive limits client runahead after host acknowledgements. Strict Lockstep uses full host timing for maximum compatibility.",
       NULL,
       "wireless",
       {
          { "adaptive", "Adaptive (Default)" },
          { "lockstep", "Strict Lockstep (Compatibility)" },
-         { "realtime", "Realtime (50 ms wait)" },
          { NULL, NULL },
       },
       "adaptive"
-   },
-   {
-      "seedlessds_pxi_wm_hle",
-      "High-Level Wireless (PXI WM HLE)",
-      NULL,
-      "Bypass low-level RF slot timing via NitroSDK PXI WM HLE with adaptive DataSharing buffering to eliminate high-latency stutter and desyncs. Auto enables this for Mario Kart DS only.",
-      NULL,
-      "wireless",
-      {
-         { "auto", "Auto (MKDS only)" },
-         { "enabled", "Enabled (All games)" },
-         { "disabled", "Disabled (Low-level 802.11 HLE)" },
-         { NULL, NULL },
-      },
-      "auto"
-   },
-   {
-      "seedlessds_pxi_wm_delay_frames",
-      "High-Level Wireless DataSharing Delay Frames",
-      NULL,
-      "Target Port 12 DataSharing buffer depth in frames (16.7ms each). Auto measures RTT and adds jitter headroom; increase on high-latency or jittery Wi-Fi to reduce stutters.",
-      NULL,
-      "wireless",
-      {
-         { "auto", "Auto (RTT + jitter headroom)" },
-         { "2", "2 frames (min / LAN)" },
-         { "3", "3 frames (~50ms)" },
-         { "4", "4 frames (~67ms)" },
-         { "5", "5 frames (~83ms)" },
-         { "6", "6 frames (~100ms)" },
-         { "7", "7 frames (~117ms)" },
-         { "8", "8 frames (~133ms)" },
-         { "10", "10 frames (~167ms, VPN)" },
-         { "12", "12 frames (~200ms, high-latency VPN)" },
-         { NULL, NULL },
-      },
-      "auto"
    },
    {
       "seedlessds_internet",

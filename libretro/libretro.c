@@ -460,18 +460,55 @@ static void service_fast_forward(void)
     set_fast_forward(g_ff_toggled || hold_held);
 }
 
+static bool RETRO_CALLCONV update_core_options_display(void)
+{
+    static int last_wireless = -1;
+    static int last_lle = -1;
+    int wireless_on;
+    int lle_on;
+    struct retro_core_option_display disp;
+
+    if (!environ_cb)
+        return false;
+
+    wireless_on = opt_enabled("seedlessds_local_wireless", 1) ? 1 : 0;
+    lle_on = (wireless_on &&
+              strcmp(opt_value("seedlessds_local_wireless_lle", "auto"),
+                     "enabled") == 0) ? 1 : 0;
+
+    if (wireless_on == last_wireless && lle_on == last_lle)
+        return false;
+
+    last_wireless = wireless_on;
+    last_lle = lle_on;
+
+    disp.key = "seedlessds_local_wireless_transport";
+    disp.visible = wireless_on != 0;
+    environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &disp);
+
+    disp.key = "seedlessds_local_wireless_lle";
+    disp.visible = wireless_on != 0;
+    environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &disp);
+
+    disp.key = "seedlessds_local_wireless_sync";
+    disp.visible = lle_on != 0;
+    environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &disp);
+
+    return true;
+}
+
 static void apply_network_options(void)
 {
     const char *sync = opt_value("seedlessds_local_wireless_sync", "adaptive");
     const char *transport =
         opt_value("seedlessds_local_wireless_transport", "auto");
+    const char *lle = opt_value("seedlessds_local_wireless_lle", "auto");
     seedless_wireless_sync_mode_t mode = SEEDLESS_WIRELESS_SYNC_ADAPTIVE;
     seedless_wireless_transport_t link = SEEDLESS_WIRELESS_TRANSPORT_AUTO;
+    int wm_mode = 0; /* WM_HLE_MODE_AUTO */
 
     if (strcmp(sync, "lockstep") == 0)
         mode = SEEDLESS_WIRELESS_SYNC_LOCKSTEP;
-    else if (strcmp(sync, "realtime") == 0)
-        mode = SEEDLESS_WIRELESS_SYNC_REALTIME;
 
     if (strcmp(transport, "direct") == 0)
         link = SEEDLESS_WIRELESS_TRANSPORT_DIRECT;
@@ -480,26 +517,19 @@ static void apply_network_options(void)
     else if (strcmp(transport, "melonds-lan") == 0)
         link = SEEDLESS_WIRELESS_TRANSPORT_MELONDS_LAN;
 
+    if (strcmp(lle, "enabled") == 0)
+        wm_mode = 2; /* WM_HLE_MODE_DISABLED (Force LLE) */
+    else if (strcmp(lle, "disabled") == 0)
+        wm_mode = 1; /* WM_HLE_MODE_ENABLED (Force HLE) */
+
     seedless_network_set_enabled(opt_enabled("seedlessds_local_wireless", 1));
     seedless_network_set_transport(link);
     seedless_network_set_sync_mode(mode);
     seedless_network_set_internet_enabled(opt_enabled("seedlessds_internet", 0));
 
-    {
-        const char *pxi_wm = opt_value("seedlessds_pxi_wm_hle", "auto");
-        int wm_mode = 0; /* auto */
-        if (strcmp(pxi_wm, "enabled") == 0)
-            wm_mode = 1;
-        else if (strcmp(pxi_wm, "disabled") == 0)
-            wm_mode = 2;
-        wm_hle_set_mode(wm_mode);
-
-        const char *delay_str = opt_value("seedlessds_pxi_wm_delay_frames", "auto");
-        int delay_frames = 0;
-        if (strcmp(delay_str, "auto") != 0)
-            delay_frames = atoi(delay_str);
-        wm_hle_set_delay_frames(delay_frames);
-    }
+    wm_hle_set_mode(wm_mode);
+    wm_hle_set_delay_frames(0);
+    update_core_options_display();
 }
 
 static unsigned opt_unsigned(const char *key, unsigned fallback)
@@ -1046,6 +1076,13 @@ void retro_set_environment(retro_environment_t cb)
         log_cb = log_fallback;
 
     libretro_set_core_options(cb, &g_libretro_supports_option_categories);
+    {
+        struct retro_core_options_update_display_callback display_cb = {
+            update_core_options_display
+        };
+        cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_UPDATE_DISPLAY_CALLBACK,
+           &display_cb);
+    }
     cb(RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME, &no_content);
 }
 
