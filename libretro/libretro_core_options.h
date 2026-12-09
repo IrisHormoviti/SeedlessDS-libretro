@@ -221,7 +221,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "seedlessds_audio_latency",
       "Audio Latency",
       NULL,
-      "Native OpenSL buffer size: Low ≈ 1 frame, Medium ≈ 2, High ≈ 4. Libretro frontends control their own audio buffering.",
+      "Sets the core audio buffer and requests a frontend minimum of about 1, 2, or 4 DS frames (17, 34, or 67 ms). Frontends may choose a larger buffer.",
       NULL,
       "audio",
       {
@@ -350,7 +350,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "seedlessds_preload_roms",
       "Uncompress / Preload ROMs (Restart)",
       NULL,
-      "Unpack compressed games to storage (uses less RAM, slower load).",
+      "Preload ROM pages to reduce storage stalls. Compressed ROMs are cached uncompressed on storage before mapping.",
       NULL,
       "system",
       {
@@ -358,7 +358,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
          { "enabled", NULL },
          { NULL, NULL },
       },
-      "disabled"
+      "enabled"
    },
    {
       "seedlessds_slot2",

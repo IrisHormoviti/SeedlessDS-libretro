@@ -79,6 +79,10 @@ uint32_t nds_perf_word(nds_t *nds);
 void nds_screen_buffers(nds_t *nds, const void **top, const void **bottom);
 int nds_screens_rgba(nds_t *nds, void *top, void *bottom);
 int nds_screens_rgba_scale(nds_t *nds, void *top, void *bottom, unsigned scale);
+/* Write the stacked top/bottom image directly to a framebuffer with byte pitch. */
+int nds_screens_rgba_pitched(nds_t *nds, void *frame, size_t pitch);
+int nds_screens_rgba_scale_pitched(nds_t *nds, void *frame, size_t pitch,
+                                   unsigned scale);
 int nds_screenshot(nds_t *nds, void *rgba, size_t size);
 void nds_clear_screens(nds_t *nds, uint32_t texture_top, uint32_t texture_bottom);
 void nds_signal_screen(nds_t *nds);

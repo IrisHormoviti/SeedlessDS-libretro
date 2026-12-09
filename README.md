@@ -176,10 +176,20 @@ loading and JIT compilation separately. Use a recorded startup block set to
 evaluate prewarming while retaining JIT fallback for overlays and modified code.
 [melonDS GPU compositor](https://github.com/melonDS-emu/melonDS/blob/906e9ebb27da8c6a715cd7abab4abfe8a8d29427/src/GPU_OpenGL.cpp)
 
-Follow-up: investigate frontend audio delay on ClamOS. Check whether the frontend
-handles `RETRO_ENVIRONMENT_SET_MINIMUM_AUDIO_LATENCY`, how many callback periods
-it primes, and whether its output queue can grow without a bound during pacing
-stalls. Tune these frontend settings independently of emulated audio generation.
+The core's Audio Latency option now requests `RETRO_ENVIRONMENT_SET_MINIMUM_AUDIO_LATENCY`
+at roughly 17/34/67 ms (one/two/four DS frames). This is a minimum hint: frontends
+may retain a larger value and requests below the current latency do not reduce it.
+For ClamOS, check that the environment command is handled, how many callback
+periods the audio backend primes, and whether its output queue can grow without a
+bound during pacing stalls. Tune frontend queueing independently of emulated
+audio generation.
+
+For frontends that can provide CPU-writable scanout buffers, the core requests
+`RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER` and writes XRGB8888 output
+directly into the returned pitched framebuffer. A frontend can remove its extra
+frame copy by preserving the returned pointer through `video_refresh`; true direct
+scanout additionally requires a scanout-capable allocation and correct buffer
+lifetime tracking.
 
 ---
 

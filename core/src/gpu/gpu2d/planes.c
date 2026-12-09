@@ -3,6 +3,9 @@
 #include "hires_runtime.h"
 #include "blob_symbols.h"
 #include "mem_access.h"
+#if defined(__ARM_NEON) && !defined(__AARCH64EB__) && !defined(__ARMEB__)
+#include <arm_neon.h>
+#endif
 
 
 
@@ -1354,6 +1357,26 @@ void gpu2d_planes_average_pixels16(unsigned char *dest, const unsigned char *sou
             end_dest <= (uintptr_t)source) {
             uint32_t block = count & ~UINT32_C(7);
 
+#if defined(__ARM_NEON) && !defined(__AARCH64EB__) && !defined(__ARMEB__)
+            const uint16x8_t red_mask = vdupq_n_u16(UINT16_C(0x001f));
+            const uint16x8_t green_mask = vdupq_n_u16(UINT16_C(0x003f));
+            const uint16x8_t blue_mask = vdupq_n_u16(UINT16_C(0x001f));
+            for (i = 0u; i < block; i += 8u) {
+                size_t base = (size_t)i * 2u;
+                uint16x8_t d = vld1q_u16((const uint16_t *)(dest + base));
+                uint16x8_t s = vld1q_u16((const uint16_t *)(source + base));
+                uint16x8_t r = vshrq_n_u16(vaddq_u16(vandq_u16(d, red_mask),
+                                                     vandq_u16(s, red_mask)), 1);
+                uint16x8_t g = vshlq_n_u16(vshrq_n_u16(
+                    vaddq_u16(vandq_u16(vshrq_n_u16(d, 5), green_mask),
+                              vandq_u16(vshrq_n_u16(s, 5), green_mask)), 1), 5);
+                uint16x8_t b = vshlq_n_u16(vshrq_n_u16(
+                    vaddq_u16(vandq_u16(vshrq_n_u16(d, 11), blue_mask),
+                              vandq_u16(vshrq_n_u16(s, 11), blue_mask)), 1), 11);
+                vst1q_u16((uint16_t *)(dest + base),
+                          vorrq_u16(r, vorrq_u16(g, b)));
+            }
+#else
             for (i = 0u; i < block; i += 8u) {
                 uint16_t values_dest[8];
                 uint16_t values_source[8];
@@ -1368,6 +1391,7 @@ void gpu2d_planes_average_pixels16(unsigned char *dest, const unsigned char *sou
                                                    values_source[j]);
                 write_eight(dest + base, result);
             }
+#endif
 
             if (block == count)
                 return;

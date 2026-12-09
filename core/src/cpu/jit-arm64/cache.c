@@ -31,12 +31,13 @@ uint64_t jit_block_lookup_secondary[2][ARM_BLOCK_LOOKUP][2]
 
 static void *jit_block_lookup_cached(void *ctx, uint32_t pc);
 
-/* Mix the low address bits used by the direct-mapped dispatch table with
- * higher region bits. DS code commonly repeats the same block offsets in
- * ROM, RAM, and TCM, which otherwise evict each other from the 1024 slots. */
+/* Fold low offset, page, and region bits into the direct-mapped dispatch
+ * index. DS code often repeats block offsets in ROM, RAM, and TCM; without
+ * the upper bits those aliases evict each other from the 1024 slots. */
 static inline uint32_t jit_dispatch_cache_index(uint32_t pc)
 {
-    return ((pc >> 2) ^ (pc >> 12)) & (ARM_BLOCK_LOOKUP - 1u);
+    return ((pc >> 2) ^ (pc >> 12) ^ (pc >> 22)) &
+           (ARM_BLOCK_LOOKUP - 1u);
 }
 static void flush_cache_range(const uint8_t *first, const uint8_t *last);
 static uint64_t jit_native_mapping_signature(const nds_t *nds);
@@ -50,7 +51,7 @@ static uint64_t jit_native_hash_u64(uint64_t hash, uint64_t value);
 #define JIT_WARM_CACHE_PREWARM_ENTRIES 2048u
 #define JIT_WARM_CACHE_SIGNATURE_HALFWORDS 4u
 #define JIT_NATIVE_CACHE_MAGIC 0x4e4a5344u
-#define JIT_NATIVE_CACHE_VERSION 2u
+#define JIT_NATIVE_CACHE_VERSION 3u
 #ifndef SEEDLESS_JIT_NATIVE_CACHE_ABI
 #define SEEDLESS_JIT_NATIVE_CACHE_ABI UINT64_C(0)
 #endif
@@ -133,7 +134,7 @@ typedef struct jit_warm_cache_header {
 /* Native blocks contain relative branches into the core and arena. Restore is
  * allowed only for this exact emitter ABI, ROM, and a complete set of guest
  * instruction signatures. Keep metadata separate from the arena so pointers
- * can be rebased and all guest/JIT invalidation maps can be restored. */
+ * can be rebased and live invalidation maps rebuilt from validated ranges. */
 typedef struct jit_native_cache_header {
     uint32_t magic;
     uint32_t version;
@@ -177,20 +178,6 @@ typedef struct jit_native_compile_frame {
 typedef struct jit_native_cache_aux {
     uint32_t arm9_itcm_arm[ARM_ITCM_ARM_BLOCKS];
     uint32_t arm9_itcm_thumb[ARM_ITCM_THUMB_BLOCKS];
-    uint32_t arm9_page_bits[0x1000];
-    uint32_t arm9_group_bits[0x80];
-    uint32_t arm7_page_bits[0x1000];
-    uint32_t arm7_group_bits[0x80];
-    uint32_t main_ram_page_bits[0x40];
-    uint32_t itcm_page_bits;
-    uint32_t shared_wram_page_bits;
-    uint32_t arm7_wram_page_bits;
-    uint32_t vram_page_bits[BUS_VRAM_BITMAP_WORDS];
-    uint8_t main_ram_code_bits[0x40000];
-    uint32_t itcm_code_bits[0x200];
-    uint8_t shared_wram_code_bits[0x800];
-    uint8_t arm7_wram_code_bits[0x1000];
-    uint8_t vram_code_bits[0xa400];
 } jit_native_cache_aux_t;
 
 static jit_warm_cache_entry_t jit_warm_cache_entries[JIT_WARM_CACHE_MAX_ENTRIES];
@@ -545,71 +532,34 @@ void jit_native_cache_compile_end(void *ctx, uint32_t pc, uint8_t *entry)
 
 static void jit_native_cache_capture_aux(nds_t *nds, jit_native_cache_aux_t *aux)
 {
-    bus_t *bus = &nds->bus;
     memcpy(aux->arm9_itcm_arm, nds->arm9.itcm_arm_blocks,
            sizeof aux->arm9_itcm_arm);
     memcpy(aux->arm9_itcm_thumb, nds->arm9.itcm_thumb_blocks,
            sizeof aux->arm9_itcm_thumb);
-    memcpy(aux->arm9_page_bits, nds->arm9.pagetable.page_bits,
-           sizeof aux->arm9_page_bits);
-    memcpy(aux->arm9_group_bits, nds->arm9.pagetable.group_bits,
-           sizeof aux->arm9_group_bits);
-    memcpy(aux->arm7_page_bits, nds->arm7.pagetable.page_bits,
-           sizeof aux->arm7_page_bits);
-    memcpy(aux->arm7_group_bits, nds->arm7.pagetable.group_bits,
-           sizeof aux->arm7_group_bits);
-    memcpy(aux->main_ram_page_bits, bus->main_ram_page_bits,
-           sizeof aux->main_ram_page_bits);
-    aux->itcm_page_bits = bus->itcm_page_bits;
-    aux->shared_wram_page_bits = bus->shared_wram_page_bits;
-    aux->arm7_wram_page_bits = bus->arm7_wram_page_bits;
-    memcpy(aux->vram_page_bits, bus->vram_page_bits,
-           sizeof aux->vram_page_bits);
-    memcpy(aux->main_ram_code_bits, bus->main_ram_code_bits,
-           sizeof aux->main_ram_code_bits);
-    memcpy(aux->itcm_code_bits, bus->itcm_code_bits,
-           sizeof aux->itcm_code_bits);
-    memcpy(aux->shared_wram_code_bits, bus->shared_wram_code_bits,
-           sizeof aux->shared_wram_code_bits);
-    memcpy(aux->arm7_wram_code_bits, bus->arm7_wram_code_bits,
-           sizeof aux->arm7_wram_code_bits);
-    memcpy(aux->vram_code_bits, bus->vram_code_bits,
-           sizeof aux->vram_code_bits);
 }
 
 static void jit_native_cache_apply_aux(nds_t *nds,
                                        const jit_native_cache_aux_t *aux)
 {
-    bus_t *bus = &nds->bus;
     memcpy(nds->arm9.itcm_arm_blocks, aux->arm9_itcm_arm,
            sizeof aux->arm9_itcm_arm);
     memcpy(nds->arm9.itcm_thumb_blocks, aux->arm9_itcm_thumb,
            sizeof aux->arm9_itcm_thumb);
-    memcpy(nds->arm9.pagetable.page_bits, aux->arm9_page_bits,
-           sizeof aux->arm9_page_bits);
-    memcpy(nds->arm9.pagetable.group_bits, aux->arm9_group_bits,
-           sizeof aux->arm9_group_bits);
-    memcpy(nds->arm7.pagetable.page_bits, aux->arm7_page_bits,
-           sizeof aux->arm7_page_bits);
-    memcpy(nds->arm7.pagetable.group_bits, aux->arm7_group_bits,
-           sizeof aux->arm7_group_bits);
-    memcpy(bus->main_ram_page_bits, aux->main_ram_page_bits,
-           sizeof aux->main_ram_page_bits);
-    bus->itcm_page_bits = aux->itcm_page_bits;
-    bus->shared_wram_page_bits = aux->shared_wram_page_bits;
-    bus->arm7_wram_page_bits = aux->arm7_wram_page_bits;
-    memcpy(bus->vram_page_bits, aux->vram_page_bits,
-           sizeof aux->vram_page_bits);
-    memcpy(bus->main_ram_code_bits, aux->main_ram_code_bits,
-           sizeof aux->main_ram_code_bits);
-    memcpy(bus->itcm_code_bits, aux->itcm_code_bits,
-           sizeof aux->itcm_code_bits);
-    memcpy(bus->shared_wram_code_bits, aux->shared_wram_code_bits,
-           sizeof aux->shared_wram_code_bits);
-    memcpy(bus->arm7_wram_code_bits, aux->arm7_wram_code_bits,
-           sizeof aux->arm7_wram_code_bits);
-    memcpy(bus->vram_code_bits, aux->vram_code_bits,
-           sizeof aux->vram_code_bits);
+}
+
+static void jit_native_cache_clear_tracking(nds_t *nds)
+{
+    bus_t *bus = &nds->bus;
+    memset(bus->main_ram_page_bits, 0, sizeof bus->main_ram_page_bits);
+    bus->itcm_page_bits = 0;
+    bus->shared_wram_page_bits = 0;
+    bus->arm7_wram_page_bits = 0;
+    memset(bus->vram_page_bits, 0, sizeof bus->vram_page_bits);
+    memset(bus->main_ram_code_bits, 0, sizeof bus->main_ram_code_bits);
+    memset(bus->itcm_code_bits, 0, sizeof bus->itcm_code_bits);
+    memset(bus->shared_wram_code_bits, 0, sizeof bus->shared_wram_code_bits);
+    memset(bus->arm7_wram_code_bits, 0, sizeof bus->arm7_wram_code_bits);
+    memset(bus->vram_code_bits, 0, sizeof bus->vram_code_bits);
 }
 
 static int jit_native_cache_encode_pointer(const uint8_t *base,
@@ -633,134 +583,28 @@ static uint64_t jit_native_hash_u64(uint64_t hash, uint64_t value)
     return hash;
 }
 
-static int jit_native_normalize_data_pointer(const nds_t *nds, uintptr_t pointer,
-                                             uint64_t *normalized)
-{
-    const bus_t *bus = &nds->bus;
-    const struct {
-        uintptr_t base;
-        size_t size;
-        uint32_t tag;
-    } ranges[] = {
-        { (uintptr_t)nds, NDS_MACHINE_SIZE, 1 },
-        { (uintptr_t)bus->shared_region, 0x4000000u, 2 },
-        { (uintptr_t)bus->address_window, BUS_ADDRESS_WINDOW_BYTES, 3 },
-        { (uintptr_t)bus->vram_region, 0x800000u, 4 },
-        { (uintptr_t)bus->vram_window, 0x800000u, 5 }
-    };
-    if (pointer == 0) {
-        *normalized = 0;
-        return 1;
-    }
-    for (size_t i = 0; i < sizeof ranges / sizeof ranges[0]; i++) {
-        if (!ranges[i].base || pointer < ranges[i].base ||
-            pointer - ranges[i].base >= ranges[i].size)
-            continue;
-        *normalized = ((uint64_t)ranges[i].tag << 56) |
-                      (uint64_t)(pointer - ranges[i].base);
-        return 1;
-    }
-    return 0;
-}
-
-static int jit_native_hash_region_pointer(const nds_t *nds, uint64_t *hash,
-                                          uintptr_t pointer, int is_code)
-{
-    uint64_t normalized;
-    if (!pointer) {
-        *hash = jit_native_hash_u64(*hash, 0);
-        return 1;
-    }
-    if (is_code) {
-        normalized = pointer - (uintptr_t)&jit_native_mapping_signature;
-    } else if (!jit_native_normalize_data_pointer(nds, pointer, &normalized)) {
-        return 0;
-    }
-    *hash = jit_native_hash_u64(*hash, normalized);
-    return 1;
-}
-
 static uint64_t jit_native_mapping_signature(const nds_t *nds)
 {
-    const bus_t *bus = &nds->bus;
     uint64_t hash = UINT64_C(14695981039346656037);
     /* Generated blocks contain PC-relative branches between the JIT arena
-     * and core text. This displacement is ASLR-stable, but depends on the
-     * final ELF layout and must match before saved machine code is reused. */
+     * and core text. The displacement must match exactly before saved machine
+     * code is reused: a different arena or image placement requires branch
+     * relocation, which this cache format does not yet perform.
+     * The build ABI also fingerprints the emitter sources and toolchain.
+     * Guest bus mappings are deliberately omitted: cached blocks contain guest
+     * PCs and use live bus helpers, while each block's instruction bytes are
+     * checked separately and its write-watch state is rebuilt on restore. */
     hash = jit_native_hash_u64(hash,
         (uint64_t)((uintptr_t)&nds->jit_arena -
                    (uintptr_t)&jit_native_mapping_signature));
-    for (uint32_t i = 0; i < BUS_REGIONS; i++) {
-        const bus_region_t *region = &bus->region[i];
-        hash = jit_native_hash_u64(hash, region->mask);
-        /* Palette and OAM mappings start as lazy handlers and become direct
-         * VRAM mappings during display setup. Generated memory operations use
-         * the live bus helpers, so those dispatch details are not embedded in
-         * native blocks; hashing them would reject every normal game cache. */
-        if (i == 10 || i == 11 || i == 14 || i == 15) {
-            if (!jit_native_hash_region_pointer(nds, &hash,
-                    (uintptr_t)region->page_bits, 0) ||
-                !jit_native_hash_region_pointer(nds, &hash,
-                    (uintptr_t)region->code_bits, 0))
-                return 0;
 #if defined(SEEDLESS_JIT_PROFILE)
-            jit_native_mapping_checkpoints[i] = hash;
-#endif
-            continue;
-        }
-        hash = jit_native_hash_u64(hash, region->read_kind);
-        hash = jit_native_hash_u64(hash, region->write_kind);
-        if (!jit_native_hash_region_pointer(nds, &hash,
-                (uintptr_t)region->read8, region->read_kind != BUS_REGION_DIRECT) ||
-            !jit_native_hash_region_pointer(nds, &hash,
-                (uintptr_t)region->read16, 1) ||
-            !jit_native_hash_region_pointer(nds, &hash,
-                (uintptr_t)region->read32, 1) ||
-            !jit_native_hash_region_pointer(nds, &hash,
-                (uintptr_t)region->write8, region->write_kind != BUS_REGION_DIRECT) ||
-            !jit_native_hash_region_pointer(nds, &hash,
-                (uintptr_t)region->write16, 1) ||
-            !jit_native_hash_region_pointer(nds, &hash,
-                (uintptr_t)region->write32, 1) ||
-            !jit_native_hash_region_pointer(nds, &hash,
-                (uintptr_t)region->page_bits, 0) ||
-            !jit_native_hash_region_pointer(nds, &hash,
-                (uintptr_t)region->code_bits, 0) ||
-            !jit_native_hash_region_pointer(nds, &hash,
-                (uintptr_t)region->bitmap_lookup[0], 1) ||
-            !jit_native_hash_region_pointer(nds, &hash,
-                (uintptr_t)region->bitmap_lookup[1], 1))
-            return 0;
-#if defined(SEEDLESS_JIT_PROFILE)
-        jit_native_mapping_checkpoints[i] = hash;
-#endif
-    }
-#if defined(SEEDLESS_JIT_PROFILE)
-    jit_native_mapping_checkpoints[BUS_REGIONS] = hash;
-#endif
-    for (uint32_t i = 0; i < VRAM_BANKS; i++)
-        if (!jit_native_hash_region_pointer(nds, &hash,
-                (uintptr_t)bus->vram_bank[i], 0))
-            return 0;
-#if defined(SEEDLESS_JIT_PROFILE)
-    jit_native_mapping_checkpoints[BUS_REGIONS + 1] = hash;
-#endif
-    for (uint32_t i = 0; i < 2; i++)
-        for (uint32_t j = 0; j < 2; j++)
-            if (!jit_native_hash_region_pointer(nds, &hash,
-                    (uintptr_t)bus->wram_window[i][j], 0))
-                return 0;
-#if defined(SEEDLESS_JIT_PROFILE)
-    jit_native_mapping_checkpoints[BUS_REGIONS + 2] = hash;
-    jit_native_mapping_checkpoints[BUS_REGIONS + 3] = bus->dtcm_start;
-    jit_native_mapping_checkpoints[BUS_REGIONS + 4] = bus->dtcm_end;
-    jit_native_mapping_checkpoints[BUS_REGIONS + 5] = bus->itcm_size;
+    jit_native_mapping_checkpoints[BUS_REGIONS + 5] = nds->bus.itcm_size;
     jit_native_mapping_checkpoints[BUS_REGIONS + 6] =
         nds->arm9.cp15->dtcm_below_64mb;
 #endif
-    hash = jit_native_hash_u64(hash, bus->dtcm_start);
-    hash = jit_native_hash_u64(hash, bus->dtcm_end);
-    hash = jit_native_hash_u64(hash, bus->itcm_size);
+    /* These are the only current guest mapping properties specialized by the
+     * emitter. A moved DTCM window is handled by live memory helpers. */
+    hash = jit_native_hash_u64(hash, nds->bus.itcm_size);
     hash = jit_native_hash_u64(hash, nds->arm9.cp15->dtcm_below_64mb);
     return hash ? hash : 1;
 }
@@ -768,42 +612,20 @@ static uint64_t jit_native_mapping_signature(const nds_t *nds)
 #if defined(SEEDLESS_JIT_PROFILE)
 static const char *jit_native_mapping_mismatch_status(void)
 {
-    static char status[48];
-    for (uint32_t i = 0; i < BUS_REGIONS; i++) {
-        if (jit_native_mapping_checkpoints[i] !=
-            jit_native_mapping_initial_checkpoints[i]) {
-            snprintf(status, sizeof status, "bus-region-%u-changed", i);
-            return status;
-        }
-    }
-    if (jit_native_mapping_checkpoints[BUS_REGIONS] !=
-        jit_native_mapping_initial_checkpoints[BUS_REGIONS])
-        return "bus-region-map-changed";
-    if (jit_native_mapping_checkpoints[BUS_REGIONS + 1] !=
-        jit_native_mapping_initial_checkpoints[BUS_REGIONS + 1])
-        return "vram-map-changed";
-    if (jit_native_mapping_checkpoints[BUS_REGIONS + 2] !=
-        jit_native_mapping_initial_checkpoints[BUS_REGIONS + 2])
-        return "wram-map-changed";
-    if (jit_native_mapping_checkpoints[BUS_REGIONS + 3] !=
-        jit_native_mapping_initial_checkpoints[BUS_REGIONS + 3])
-        return "dtcm-start-changed";
-    if (jit_native_mapping_checkpoints[BUS_REGIONS + 4] !=
-        jit_native_mapping_initial_checkpoints[BUS_REGIONS + 4])
-        return "dtcm-end-changed";
     if (jit_native_mapping_checkpoints[BUS_REGIONS + 5] !=
         jit_native_mapping_initial_checkpoints[BUS_REGIONS + 5])
         return "itcm-size-changed";
     if (jit_native_mapping_checkpoints[BUS_REGIONS + 6] !=
         jit_native_mapping_initial_checkpoints[BUS_REGIONS + 6])
         return "dtcm-fastpath-flag-changed";
-    return "dtcm-itcm-map-changed";
+    return "code-layout-changed";
 }
 #endif
 
 static int jit_native_cache_try_restore(nds_t *nds)
 {
-    if (!jit_warm_cache_enabled || jit_native_cache_root_fd < 0 ||
+    if (SEEDLESS_JIT_NATIVE_CACHE_ABI == 0 ||
+        !jit_warm_cache_enabled || jit_native_cache_root_fd < 0 ||
         !jit_native_cache_path[0] ||
         nds->runtime.jit_enabled == 0 || nds->bus.slot2_rom ||
         nds->bus.slot2_page_bits || nds->bus.slot2_code_bits ||
@@ -955,6 +777,9 @@ static int jit_native_cache_try_restore(nds_t *nds)
     }
 
     jit_native_cache_apply_aux(nds, aux);
+    /* The live page/group maps describe this launch's bus state. Rebuild only
+     * code-write tracking for restored blocks from their validated ranges. */
+    jit_native_cache_clear_tracking(nds);
     memcpy(jit_native_cache_blocks, blocks, blocks_size);
     jit_native_cache_block_count = header.block_count;
     memcpy(jit_native_cache_dependencies, dependencies, dependencies_size);
@@ -1116,6 +941,10 @@ static void jit_native_cache_save(nds_t *nds)
 {
     if (!jit_warm_cache_enabled) {
         JIT_NATIVE_CACHE_REPORT("warm-cache-disabled", 0, nds);
+        return;
+    }
+    if (SEEDLESS_JIT_NATIVE_CACHE_ABI == 0) {
+        JIT_NATIVE_CACHE_REPORT("native-cache-abi-unavailable", 0, nds);
         return;
     }
     if (jit_native_cache_root_fd < 0 || !jit_native_cache_path[0]) {

@@ -938,8 +938,9 @@ __asm__(
 "    br x1                                     \n"
 "jit_dispatch_block_cache:\n"
 /* Keep the slot in w4 while x1 holds the primary entry address. */
-/* Match jit_dispatch_cache_index(): mix address bits 2..11 with 12..21. */
+/* Match jit_dispatch_cache_index(): fold address bits 2..11, 12..21, and 22..31. */
 "    eor w4, w0, w0, lsr #10                   \n"
+"    eor w4, w4, w0, lsr #20                  \n"
 "    ubfx w4, w4, #2, #10                      \n"
 "    add x1, x28, w4, uxtw #3                  \n"
 "    ldr x2, [x1, #0x80]                       \n"
@@ -1071,11 +1072,15 @@ JIT_PROFILE_DISPATCH_COUNT("8")
 "    add x28, x19, w2, uxtw                    \n"
 /* BananaDS patch 0120: prefetch each CPU's next lookup slot while the scheduler works. */
 "    ldr w0, [x20, #0x23bc]                    \n"
-"    ubfx w1, w0, #2, #10                      \n"
+"    eor w1, w0, w0, lsr #10                   \n"
+"    eor w1, w1, w0, lsr #20                  \n"
+"    ubfx w1, w1, #2, #10                      \n"
 "    add x1, x20, w1, uxtw #3                  \n"
 "    prfm pldl1keep, [x1, #0x80]               \n"
 "    ldr w0, [x28, #0x23bc]                    \n"
-"    ubfx w1, w0, #2, #10                      \n"
+"    eor w1, w0, w0, lsr #10                   \n"
+"    eor w1, w1, w0, lsr #20                  \n"
+"    ubfx w1, w1, #2, #10                      \n"
 "    add x1, x28, w1, uxtw #3                  \n"
 "    prfm pldl1keep, [x1, #0x80]               \n"
 "    ldr w0, [x28, #8456]                      \n"

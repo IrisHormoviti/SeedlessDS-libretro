@@ -1,6 +1,10 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#if defined(__ARM_NEON) && !defined(__AARCH64EB__) && !defined(__ARMEB__)
+#include <arm_neon.h>
+#define SEEDLESS_VIDEO_NEON 1
+#endif
 #include "hires_runtime.h"
 #include "blob_symbols.h"
 #include "seedlessds/nds.h"
@@ -34,6 +38,38 @@ static uint32_t from_rgb565(uint32_t s)
 static uint32_t from_bgra(uint32_t v)
 {
     return (v & 0xff00u) | (v << 16) | ((v >> 16) & 0xffu) | PIXEL_OPAQUE;
+}
+
+static void convert_bgra_row(uint8_t *dst, const uint8_t *src,
+                             unsigned width, size_t src_step)
+{
+    unsigned x = 0;
+#if defined(SEEDLESS_VIDEO_NEON)
+    if (src_step == 4u) {
+        for (; x + 4u <= width; x += 4u) {
+            uint32x4_t pixels = vld1q_u32((const uint32_t *)(src + (size_t)x * 4u));
+            uint32x4_t red = vshlq_n_u32(vandq_u32(pixels, vdupq_n_u32(0xffu)), 16);
+            uint32x4_t green = vandq_u32(pixels, vdupq_n_u32(0xff00u));
+            uint32x4_t blue = vandq_u32(vshrq_n_u32(pixels, 16), vdupq_n_u32(0xffu));
+            uint32x4_t rgba = vorrq_u32(vorrq_u32(red, green),
+                                        vorrq_u32(blue, vdupq_n_u32(PIXEL_OPAQUE)));
+            vst1q_u32((uint32_t *)(dst + (size_t)x * 4u), rgba);
+        }
+    } else if (src_step == 8u) {
+        for (; x + 4u <= width; x += 4u) {
+            uint32x4x2_t pixels = vld2q_u32((const uint32_t *)(src + (size_t)x * 8u));
+            uint32x4_t red = vshlq_n_u32(vandq_u32(pixels.val[0], vdupq_n_u32(0xffu)), 16);
+            uint32x4_t green = vandq_u32(pixels.val[0], vdupq_n_u32(0xff00u));
+            uint32x4_t blue = vandq_u32(vshrq_n_u32(pixels.val[0], 16), vdupq_n_u32(0xffu));
+            uint32x4_t rgba = vorrq_u32(vorrq_u32(red, green),
+                                        vorrq_u32(blue, vdupq_n_u32(PIXEL_OPAQUE)));
+            vst1q_u32((uint32_t *)(dst + (size_t)x * 4u), rgba);
+        }
+    }
+#endif
+    for (; x < width; x++)
+        wr32(dst + (size_t)x * 4u,
+             from_bgra(rd32(src + (size_t)x * src_step)));
 }
 
 static int screens_are_16bit(const frontend_t *g)
@@ -101,15 +137,14 @@ int nds_screens_rgba(nds_t *nds, void *top, void *bottom)
             uint8_t *p = d0 + (size_t)y * SCREEN_ROW_RGBA;
             uint8_t *q = d1 + (size_t)y * SCREEN_ROW_RGBA;
 
-            for (x = 0; x < SCREEN_WIDTH; x++) {
-                wr32(p + (size_t)x * 4, from_bgra(rd32(a + (size_t)x * SCREEN_STEP_32)));
-                wr32(q + (size_t)x * 4, from_bgra(rd32(b + (size_t)x * SCREEN_STEP_32)));
-            }
+            convert_bgra_row(p, a, SCREEN_WIDTH, SCREEN_STEP_32);
+            convert_bgra_row(q, b, SCREEN_WIDTH, SCREEN_STEP_32);
         }
     } else {
-        for (i = 0; i < SCREEN_PIXELS; i++) {
-            wr32(d0 + (size_t)i * 4, from_bgra(rd32(s0 + (size_t)i * 4)));
-            wr32(d1 + (size_t)i * 4, from_bgra(rd32(s1 + (size_t)i * 4)));
+        for (y = 0; y < SCREEN_HEIGHT; y++) {
+            size_t row = (size_t)y * SCREEN_WIDTH * 4u;
+            convert_bgra_row(d0 + row, s0 + row, SCREEN_WIDTH, 4u);
+            convert_bgra_row(d1 + row, s1 + row, SCREEN_WIDTH, 4u);
         }
     }
     return 1;
@@ -129,7 +164,6 @@ int nds_screens_rgba_scale(nds_t *nds, void *top, void *bottom, unsigned scale)
     unsigned width;
     unsigned height;
     size_t row;
-    unsigned x;
     unsigned y;
 
     if (scale <= 1u)
@@ -152,9 +186,88 @@ int nds_screens_rgba_scale(nds_t *nds, void *top, void *bottom, unsigned scale)
         uint8_t *p = d0 + (size_t)y * row;
         uint8_t *q = d1 + (size_t)y * row;
 
-        for (x = 0; x < width; x++) {
-            wr32(p + (size_t)x * 4u, from_bgra(rd32(a + (size_t)x * 4u)));
-            wr32(q + (size_t)x * 4u, from_bgra(rd32(b + (size_t)x * 4u)));
+        convert_bgra_row(p, a, width, 4u);
+        convert_bgra_row(q, b, width, 4u);
+    }
+    return 1;
+}
+
+/* Convert directly into a frontend-owned stacked image. Keep pitch in bytes:
+ * software framebuffers may have alignment padding at the end of each row. */
+int nds_screens_rgba_pitched(nds_t *nds, void *frame, size_t pitch)
+{
+    frontend_t *g = FRONTEND;
+    const uint8_t *screens[2];
+    uint8_t *out = frame;
+    uint32_t x, y;
+
+    (void)nds;
+    if (!frame || pitch < (size_t)SCREEN_WIDTH * 4u)
+        return 0;
+    screens[0] = video_out_screen_buffer(0);
+    screens[1] = video_out_screen_buffer(1);
+    if (!screens[0] || !screens[1])
+        return 0;
+
+    if (screens_are_16bit(g)) {
+        const size_t src_pitch = screens_are_wide(g) ? SCREEN_ROW_16 : SCREEN_WIDTH * 2u;
+        const size_t src_step = screens_are_wide(g) ? SCREEN_STEP_16 : 2u;
+        for (unsigned s = 0; s < 2; s++) {
+            for (y = 0; y < SCREEN_HEIGHT; y++) {
+                const uint8_t *src = screens[s] + (size_t)y * src_pitch;
+                uint8_t *dst = out + ((size_t)s * SCREEN_HEIGHT + y) * pitch;
+                for (x = 0; x < SCREEN_WIDTH; x++)
+                    wr32(dst + (size_t)x * 4u,
+                         from_rgb565(rd16(src + (size_t)x * src_step)));
+            }
+        }
+        return 1;
+    }
+
+    {
+        const size_t src_pitch = screens_are_wide(g) ? SCREEN_ROW_32 : SCREEN_WIDTH * 4u;
+        const size_t src_step = screens_are_wide(g) ? SCREEN_STEP_32 : 4u;
+        for (unsigned s = 0; s < 2; s++) {
+            for (y = 0; y < SCREEN_HEIGHT; y++) {
+                const uint8_t *src = screens[s] + (size_t)y * src_pitch;
+                uint8_t *dst = out + ((size_t)s * SCREEN_HEIGHT + y) * pitch;
+                convert_bgra_row(dst, src, SCREEN_WIDTH, src_step);
+            }
+        }
+    }
+    return 1;
+}
+
+/* The high-resolution renderer stores a contiguous 32-bit image for each
+ * engine. This variant preserves that fast path while honoring frontend pitch. */
+int nds_screens_rgba_scale_pitched(nds_t *nds, void *frame, size_t pitch,
+                                   unsigned scale)
+{
+    frontend_t *g = FRONTEND;
+    const uint8_t *screens[2];
+    uint8_t *out = frame;
+    unsigned width, height, y;
+    size_t row;
+
+    if (scale <= 1u)
+        return nds_screens_rgba_pitched(nds, frame, pitch);
+    if (screens_are_16bit(g) || !frame)
+        return 0;
+    width = SCREEN_WIDTH * scale;
+    height = SCREEN_HEIGHT * scale;
+    row = (size_t)width * 4u;
+    if (pitch < row)
+        return 0;
+    screens[0] = video_out_screen_buffer(0);
+    screens[1] = video_out_screen_buffer(1);
+    if (!screens[0] || !screens[1])
+        return 0;
+
+    for (unsigned s = 0; s < 2; s++) {
+        for (y = 0; y < height; y++) {
+            const uint8_t *src = screens[s] + (size_t)y * row;
+            uint8_t *dst = out + ((size_t)s * height + y) * pitch;
+            convert_bgra_row(dst, src, width, 4u);
         }
     }
     return 1;

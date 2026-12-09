@@ -24,6 +24,15 @@
 uint32_t archive_zip_open_extracted_rom(uint8_t *state, const char *path,
                                        uint32_t mode, uint32_t flags_path);
 
+/* Prefault ordinary DS images so gameplay avoids first-touch storage stalls,
+ * but leave unusually large images demand-paged to protect startup and RAM. */
+#define ARCHIVE_ROM_POPULATE_LIMIT (64u * 1024u * 1024u)
+static uint32_t archive_rom_map_flags(uint32_t preload, uint32_t size)
+{
+    return 2u | ((preload && size != 0 && size <= ARCHIVE_ROM_POPULATE_LIMIT)
+                     ? 0x8000u : 0u);
+}
+
 
 
 
@@ -43,7 +52,6 @@ void *archive_open_rom(const char *path, const char *cache,
     int (*arm)(char *, size_t, const char *, ...) = str_vsprintf_caller_limit_5;
     void (*arm2)(char *, long, size_t, const char *, ...) = archive_vsnprintf_limited;
 
-    uint32_t mode = (private == 0) ? 2u : 0x8002u;
     if (path == 0) return 0;
 
     int fd = nds_platform_default()->files.open_fd(nds_platform_default()->user, path, 0);
@@ -80,9 +88,11 @@ void *archive_open_rom(const char *path, const char *cache,
                 }
             }
             c_lseek(fd, 0, 0);
+            uint32_t map_flags = archive_rom_map_flags(private,
+                                                        *(uint32_t *)(b + 20));
             void *m = ((void *(*)(void *, unsigned long, uint32_t, uint32_t,
                                   int, long))sym_libc_mmap)(
-                          0, *(uint32_t *)(b + 20), 1, mode, fd, 0);
+                          0, *(uint32_t *)(b + 20), 1, map_flags, fd, 0);
             *(void **)(b + 8) = m;
             if (m != (void *)-1) return b;
             if (!(skip & 1)) break;
@@ -222,7 +232,6 @@ uint32_t archive_zip_open_extracted_rom(uint8_t *state, const char *path,
     static fn_mmap core_mmap;
     char name[0x400];
     uint32_t fail = 1;
-    int flags = flags_path == 0 ? 2 : 0x8002;
 
     if (!core_lseek)
         core_lseek = (fn_lseek)sym_libc_lseek;
@@ -243,6 +252,7 @@ uint32_t archive_zip_open_extracted_rom(uint8_t *state, const char *path,
     wr32(state + 16, (uint32_t)end);
     wr8(state + 28, 1);
     wr32(state + 24, 0);
+    uint32_t flags = archive_rom_map_flags(flags_path, (uint32_t)end);
 
     if (mode != 0) {
         core_lseek(fd, 0x80, 0);

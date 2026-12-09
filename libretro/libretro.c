@@ -1,4 +1,5 @@
 #include <stdarg.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,6 +83,9 @@ static int g_stylus_touching;
 /* The crosshair is a virtual-stylus aid. A real touchscreen press already
  * shows the stylus, so drawing it there only obscures the game. */
 static int g_cursor_from_stick;
+/* RETRO_ENVIRONMENT_SET_MINIMUM_AUDIO_LATENCY may reinitialize the frontend's
+ * audio driver, so only repeat the hint when the core option actually changes. */
+static unsigned g_requested_audio_latency_ms = UINT_MAX;
 extern void jit_native_cache_set_root(const char *path);
 void seedless_libretro_native_cache_report(const char *status,
     uint32_t blocks, uint32_t dependencies, uint32_t itcm_variants, int error)
@@ -465,7 +469,7 @@ static uint64_t build_config_bits(void)
 
     if (opt_enabled("seedlessds_frameskip_safe", 0))
         bits |= 1ull << 47;
-    if (opt_enabled("seedlessds_preload_roms", 0))
+    if (opt_enabled("seedlessds_preload_roms", 1))
         bits |= 1ull << 48;
     if (opt_enabled("seedlessds_raw_sav", 0))
         bits |= 1ull << 50;
@@ -488,6 +492,27 @@ static void check_variables(void)
         environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) &&
         updated)
         apply_core_options(1);
+}
+
+static void request_frontend_audio_latency(void)
+{
+    const char *mode = opt_value("seedlessds_audio_latency", "low");
+    unsigned latency_ms;
+
+    /* One, two, or four DS video frames at 59.826 Hz. This is a minimum-latency
+     * hint; a frontend may keep a larger value to satisfy its audio device. */
+    if (strcmp(mode, "medium") == 0)
+        latency_ms = 34u;
+    else if (strcmp(mode, "high") == 0)
+        latency_ms = 67u;
+    else
+        latency_ms = 17u;
+
+    if (g_requested_audio_latency_ms == latency_ms)
+        return;
+    g_requested_audio_latency_ms = latency_ms;
+    if (environ_cb)
+        environ_cb(RETRO_ENVIRONMENT_SET_MINIMUM_AUDIO_LATENCY, &latency_ms);
 }
 
 static void set_seedless_root(void)
@@ -758,6 +783,36 @@ static int ensure_frame_buffer(unsigned scale)
     return 1;
 }
 
+static int present_video_to_frontend_framebuffer(unsigned width, unsigned height)
+{
+    struct retro_framebuffer framebuffer;
+    size_t minimum_pitch = (size_t)width * sizeof(uint32_t);
+
+    if (!environ_cb || !video_cb || g_cursor_from_stick)
+        return 0;
+
+    memset(&framebuffer, 0, sizeof framebuffer);
+    framebuffer.width = width;
+    framebuffer.height = height;
+    framebuffer.access_flags = RETRO_MEMORY_ACCESS_WRITE;
+    if (!environ_cb(RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER,
+                    &framebuffer))
+        return 0;
+    if (!framebuffer.data || framebuffer.width != width ||
+        framebuffer.height != height || framebuffer.format != RETRO_PIXEL_FORMAT_XRGB8888 ||
+        framebuffer.pitch < minimum_pitch)
+        return 0;
+
+    if (!nds_screens_rgba_scale_pitched(g_nds, framebuffer.data,
+                                         framebuffer.pitch, g_scale))
+        return 0;
+
+    /* Libretro requires the exact frontend pointer, dimensions and pitch. */
+    video_cb(framebuffer.data, framebuffer.width, framebuffer.height,
+             framebuffer.pitch);
+    return 1;
+}
+
 static void present_video(void)
 {
     const size_t screen_pixels = SEEDLESS_SCREEN_W * SEEDLESS_SCREEN_H;
@@ -765,6 +820,9 @@ static void present_video(void)
     unsigned width = SEEDLESS_SCREEN_W * scale;
     unsigned height = SEEDLESS_FB_H * scale;
     uint32_t *frame;
+
+    if (present_video_to_frontend_framebuffer(width, height))
+        return;
 
     if (!ensure_frame_buffer(scale)) {
         scale = 1;
@@ -986,6 +1044,7 @@ void retro_run(void)
         return;
 
     check_variables();
+    request_frontend_audio_latency();
 
     input_poll_cb();
     memset(&input, 0, sizeof input);
@@ -1296,6 +1355,7 @@ bool retro_load_game(const struct retro_game_info *info)
         strcmp(getenv("SEEDLESS_PACE_PROFILE"), "1") == 0;
     g_pace_flip_us = g_pace_video_us = g_pace_audio_us = 0;
     g_scale = opt_scale("seedlessds_resolution", 1);
+    g_requested_audio_latency_ms = UINT_MAX;
     apply_core_options(0);
 
     snprintf(g_rom_path, sizeof g_rom_path, "%s", info->path);

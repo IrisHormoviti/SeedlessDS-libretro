@@ -885,12 +885,19 @@ void gpu2d_bg_text_apply_mosaic_layers(gpu2d_engine_t *ctx, uint8_t *dsts, uint8
                         uint64_t d = (uint32_t)(s + 1u);
                         s += mx + 1u;
                         uint32_t n = mx;
-                        for (;;) {
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+                        if (n >= 8u && d + 8u <= MAX_VAL + 1u) {
+                            vst1q_u16((uint16_t *)(dst + (size_t)d * 2u),
+                                      vdupq_n_u16(v));
+                            d += 8u;
+                            n -= 8u;
+                        }
+#endif
+                        while (n != 0u) {
                             if (d > MAX_VAL) goto next;
                             wr16(dst + d * 2, v);
                             n--;
                             d++;
-                            if (n == 0) break;
                         }
                     }
                 }

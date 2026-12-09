@@ -124,6 +124,8 @@ static bool benchmark(const struct retro_game_info *game, uint64_t warmup, uint6
     jit_profile_reset();
 #endif
     if (!retro_load_game(game)) return false;
+    /* Loading the game resets the test-control pacing override. */
+    nds_control_set_unpaced(1);
     retro_run();
     if (!wait_until_paused(1, &status)) return false;
     received_video = false;
@@ -267,7 +269,6 @@ int main(int argc, char **argv)
         char *rom_path = realpath(argv[2], NULL);
         if (!rom_path) { perror(argv[2]); return 1; }
         init_frontend(time_first_video, ~0u);
-        nds_control_set_unpaced(1);
         struct retro_game_info game = { .path = rom_path };
         bool ok = benchmark(&game, warmup, frames);
         nds_control_pause(0);
@@ -314,8 +315,12 @@ int main(int argc, char **argv)
     struct retro_game_info game = { .path = rom_path };
     uint64_t first = strtoull(argv[5], NULL, 10);
     bool ok = nds_control_run_to(first) && retro_load_game(&game);
-    if (ok)
+    if (ok) {
+        /* Loading the game reinstates the frontend pacing default. Keep
+         * captures and verifier runs on the same unpaced scheduler as --bench. */
+        nds_control_set_unpaced(1);
         retro_run();
+    }
     ok = ok && capture_at(fd, first);
     for (int i = 6; ok && i < argc; i++) {
         char *end;
